@@ -1,0 +1,103 @@
+name: build-native
+
+# Builds the three in-process native libraries (sbx/bot/komari) for
+# linux/amd64 and linux/arm64.
+# - workflow_dispatch: build only, .so files are uploaded as artifacts.
+# - push of a v* tag: build, then publish a GitHub Release with all six
+#   .so files plus SHA256SUMS.txt (scripts pin these hashes).
+"on":
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build linux/${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm # native arm64 runner, no cross toolchain needed
+    runs-on: ${{ matrix.runner }}
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      # Go version must satisfy every native/*/go.mod: bot requires
+      # go 1.27.5 (cloudflared's own go.mod), sbx/komari require 1.26.0.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
+          cache-dependency-path: |
+            native/sbx/go.sum
+            native/bot/go.sum
+            native/komari/go.sum
+
+      - name: gofmt check
+        run: |
+          unformatted="$(gofmt -l native/sbx/main.go native/bot/main.go native/komari/main.go)"
+          if [ -n "$unformatted" ]; then
+            echo "not gofmt-clean: $unformatted"
+            exit 1
+          fi
+
+      - name: Build native libraries
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          # sbx: sing-box, with_quic for HY2/TUIC, with_utls for uTLS fingerprints
+          (cd native/sbx && go build -buildmode=c-shared -trimpath -buildvcs=false \
+            -tags with_quic,with_utls -ldflags="-s -w" \
+            -o "../../dist/sbx-linux-${{ matrix.arch }}.so" .)
+          (cd native/bot && go build -buildmode=c-shared -trimpath -buildvcs=false \
+            -ldflags="-s -w" \
+            -o "../../dist/bot-linux-${{ matrix.arch }}.so" .)
+          (cd native/komari && go build -buildmode=c-shared -trimpath -buildvcs=false \
+            -ldflags="-s -w" \
+            -o "../../dist/komari-linux-${{ matrix.arch }}.so" .)
+          ls -lh dist/
+          file dist/*.so
+          (cd dist && sha256sum *.so)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-linux-${{ matrix.arch }}
+          path: dist/*.so
+          if-no-files-found: error
+
+  release:
+    name: publish release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-linux-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -lh
+          sha256sum *.so > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.so
+            dist/SHA256SUMS.txt
+          fail_on_unmatched_files: true
