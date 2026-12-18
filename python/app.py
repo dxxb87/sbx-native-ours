@@ -54,8 +54,8 @@ sbx-native-ours / python/app.py — 单进程 native 版节点脚本（Python �
   CFIP           Argo 优选地址：默认 cookiebot.com，只套 Argo 链接的
                  地址处，sni/host 保持隧道域名；显式填空 = 不用优选
   UUID           不填自动生成并存 .npm/uuid.txt 持久化
-  PORT           平台 HTTP 端口，默认 3000：/ 健康检查、/sub base64
-                 订阅、/links 明文链接
+  PORT           平台 HTTP 端口，默认 3000：/ 伪装页面（兼健康检查）、
+                 /sub base64 订阅、/links 明文链接
   QUIET_MODE     1 = 安静模式（默认）：一行 [主循环] 状态（TTY 每分钟
                  原地刷新，非 TTY 只打一次，防管道写满卡死），致命错误
                  和校验警告始终打印；0 = 完整日志 + list.txt/sub.txt 落盘
@@ -135,7 +135,7 @@ class Cfg:
     PORT = env.get("PORT") or 3000
     QUIET_MODE = 1   # 1 = 安静模式，0 = 日志模式
     FORCE_DOWNLOAD = 0  # 1 = 强制重新下载 .so，0 = 用缓存
-    # 占位：仓库名待确认，Release 建好后改这里（或环境变量覆盖）
+    # 默认 v0.1.0 Release，环境变量可覆盖
     LIB_BASE_URL = env.get("LIB_BASE_URL") or "https://github.com/dxxb87/sbx-native-ours/releases/download/v0.1.0"
     LIB_DIR = env.get("LIB_DIR") or ""  # 本地 .so 目录，填了优先用本地不下载
     NAME = _clean_name(PUSH_SOURCE or socket.gethostname()) or "unknown"
@@ -881,6 +881,10 @@ def _watchdog_loop():
             os._exit(1)
 
 
+# 伪装页面：根路径/未知路径返回这个静态页（纯内嵌，无外部资源）
+FAKE_PAGE_HTML = '<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>小工具箱 · 在线工具与状态</title>\n<style>\nbody{margin:0;font-family:-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:#f6f7f9;color:#222}\n.wrap{max-width:760px;margin:0 auto;padding:48px 20px}\nh1{font-size:28px;margin:0 0 8px}\n.sub{color:#666;margin:0 0 32px}\n.card{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:20px 24px;margin-bottom:16px}\n.card h2{font-size:17px;margin:0 0 6px}\n.card p{margin:0;color:#555;line-height:1.6}\n.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#22c55e;margin-right:8px}\na{color:#2563eb;text-decoration:none}\na:hover{text-decoration:underline}\n.links a{margin-right:18px}\nfooter{color:#999;font-size:13px;margin-top:36px;text-align:center}\n</style>\n</head>\n<body>\n<div class="wrap">\n<h1>小工具箱</h1>\n<p class="sub">一些日常在线小工具，打开就能用，不用注册。</p>\n<div class="card"><h2><span class="dot"></span>服务状态</h2><p>全部服务运行正常，最近一次巡检无异常。</p></div>\n<div class="card"><h2>常用工具</h2><p class="links"><a href="#">时间戳转换</a><a href="#">JSON 格式化</a><a href="#">文本对比</a><a href="#">二维码生成</a></p></div>\n<div class="card"><h2>关于</h2><p>个人维护的小站，工具都在浏览器本地运行，不收集任何数据。有问题欢迎留言反馈。</p></div>\n<footer>© 2026 小工具箱 · 由一台小服务器默默运行</footer>\n</div>\n</body>\n</html>\n'
+
+
 # ---------------- HTTP 小服务（PaaS 健康检查 + 本地订阅）----------------
 def start_http():
     class Handler(BaseHTTPRequestHandler):
@@ -895,8 +899,8 @@ def start_http():
                 body = "\n".join(links).encode("utf-8")
                 ctype = "text/plain; charset=utf-8"
             else:
-                body = b"ok"
-                ctype = "text/plain"
+                body = FAKE_PAGE_HTML.encode("utf-8")
+                ctype = "text/html; charset=utf-8"
             self.send_response(200)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
