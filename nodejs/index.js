@@ -1,0 +1,693 @@
+'use strict';
+/*
+ * sbx-native-ours（Node 入口）— 单进程 native 版 sing-box 节点脚本
+ *
+ * 与子进程版 singbox-js 的区别：不再 spawn sing-box / cloudflared / Komari
+ * 三个外部二进制，而是把三者编成 .so（sbx.so / bot.so / komari.so）用 koffi
+ * 加载进 Node 主进程内运行（Go 侧内部 goroutine），平台上只剩一个进程。
+ * 配置口径、链接格式、cf-node-hub 推送、安静模式与 singbox-js 一致；
+ * Argo 入站是 VMess+WS（不是 VLESS），另有 AnyTLS 直连可选。
+ * 无 sshx、无每日定时重启：某个组件错误退出由看门狗 fatal 退出整进程，
+ * 交给平台拉起（Komari 本身也没有进程内 Stop，停它等于停整进程）。
+ *
+ * 依赖：唯一 npm 依赖 koffi（其余全 Node 标准库），平台必须能 npm install
+ * （koffi 有主流平台预编译包，一般不用编译工具链；装不上就用 Python 版）。
+ * .so 首次运行从 LIB_BASE_URL 下载到 .npm/native/ 并按写死的 SHA256 校验，
+ * 合计约 82MB，平台磁盘/流量要够；也可把 .so 预置在 LIB_DIR 或 ./lib 里。
+ *
+ * 配置（环境变量与代码配置段同名同义；布尔开关在代码里是光数字 1/0 独立
+ * 一行，环境变量填了 1/0 时听环境变量的，没填才看代码）：
+ *   TUIC_PORT      空/0 = 不开 TUIC
+ *   HY2_PORT       默认 25618；空/0 = 不开 Hysteria2
+ *   REALITY_PORT   空/0 = 不开 VLESS Reality
+ *   ANYTLS_PORT    空/0 = 不开 AnyTLS（默认关）
+ *   PUSH_HUB       默认 https://jd.dsb.loc.cc
+ *   PUSH_TOKEN     cf-node-hub 的 token，填了才推送（启动 + 每小时 + 域名变化）
+ *   PUSH_SOURCE    本机在面板里的名字，空 = 主机名
+ *   KOMARI_SERVER  Komari 面板地址；再配 KOMARI_TOKEN 或 KOMARI_AD_KEY 其一才跑，
+ *                  都填时 TOKEN 优先（自动发现身份文件落在 .npm，别删）
+ *   ARGO_TEMP      1 = 临时隧道（随机 *.trycloudflare.com，每次重启变）
+ *   ARGO_AUTH + ARGO_DOMAIN  都填 = 固定隧道（优先于临时），
+ *                  域名在 CF 后台指到 http://localhost:8001
+ *   ARGO_PORT      Argo 本地 VMess+WS 入站端口，默认 8001，只听 127.0.0.1
+ *   CFIP           Argo 优选地址：默认 cookiebot.com，只套 Argo 链接的地址处，
+ *                  sni/host 保持隧道域名；显式填空 = 不用优选
+ *   UUID           不填自动生成存 .npm/uuid.txt
+ *   PORT           平台 HTTP 端口，默认 3000：/ 健康检查、/sub、/links
+ *   QUIET_MODE     1 = 安静模式（默认）：无例行日志，终端只有一行 [主循环]
+ *                  状态；0 = 日志模式（排障用；临时隧道 argo.log 两种模式都写，
+ *                  抓域名靠它）
+ *   FORCE_DOWNLOAD 1 = 忽略 .npm/native 缓存、强制重新下载 .so（排障用；
+ *                  LIB_DIR / ./lib 里预置的本地 .so 仍优先）
+ *   LIB_BASE_URL   .so 下载基址（占位，待确认正式 Release 地址）
+ *   LIB_DIR        本地 .so 目录，填了优先用里面的（sbx-linux-<arch>.so
+ *                  或 sbx.so 命名都认），其次 ./lib，最后才下载
+ *
+ * 注意 PaaS 限制：TUIC / HY2 是 UDP 入站，多数 Node PaaS 不分配 UDP 端口，
+ * 在那种平台上这两条链接连不通，实际只能用 Argo（和分到 TCP 端口时的
+ * Reality / AnyTLS）；VPS / 容器上则全协议可用。
+ *
+ * 数据目录 .npm：uuid / Reality 密钥 / 自签证书 / .so 缓存 / argo.log 都在
+ * 里面，平台清文件系统的话每次重启等于换新机器（推送会自动更新面板）。
+ */
+const fs = require('fs');
+const path = require('path');
+const http = require('http');
+const https = require('https');
+const crypto = require('crypto');
+const os = require('os');
+
+const FP = path.join(__dirname, '.npm');
+fs.mkdirSync(FP, { recursive: true });
+// Komari 自动发现的身份文件（auto-discovery.json）落在进程 cwd，chdir 到
+// .npm 让它跟 uuid/证书待在一起不丢；本脚本所有路径都是绝对路径，不受影响。
+process.chdir(FP);
+
+const env = process.env;
+// 端口变量保留原始字符串做校验：undefined 用默认值，空/0 = 关闭
+const portVar = (name, dflt) => (env[name] === undefined ? dflt : env[name].trim());
+const cfg = {
+  TUIC_PORT: portVar('TUIC_PORT', ''),
+  HY2_PORT: portVar('HY2_PORT', '25618'),
+  REALITY_PORT: portVar('REALITY_PORT', ''),
+  ANYTLS_PORT: portVar('ANYTLS_PORT', ''),
+  PUSH_HUB: env.PUSH_HUB || 'https://jd.dsb.loc.cc',
+  PUSH_TOKEN: env.PUSH_TOKEN || '',
+  PUSH_SOURCE: env.PUSH_SOURCE || '',
+  KOMARI_SERVER: env.KOMARI_SERVER || '',
+  KOMARI_TOKEN: env.KOMARI_TOKEN || '',
+  KOMARI_AD_KEY: env.KOMARI_AD_KEY || '',
+  ARGO_TEMP: 0,    // 1 = 开临时隧道，0 = 关
+  ARGO_AUTH: env.ARGO_AUTH || '',
+  ARGO_DOMAIN: env.ARGO_DOMAIN || '',
+  ARGO_PORT: portVar('ARGO_PORT', '8001'),
+  CFIP: env.CFIP === undefined ? 'cookiebot.com' : env.CFIP,
+  UUID: env.UUID || '',
+  PORT: parseInt(env.PORT || '3000', 10) || 3000,
+  QUIET_MODE: 1,   // 1 = 安静模式，0 = 日志模式
+  FORCE_DOWNLOAD: 0,  // 1 = 强制重新下载 .so（排障用），0 = 用缓存
+  // 占位地址，待确认正式 Release 后改这里（或用环境变量覆盖）
+  LIB_BASE_URL: env.LIB_BASE_URL || 'https://github.com/dxxb87/sbx-native-ours/releases/download/v1.0.0',
+  LIB_DIR: env.LIB_DIR || '',
+};
+// 开关优先级：先看环境变量，填了 1/0 就听环境变量的；没填才看上面代码里的数字
+for (const k of ['ARGO_TEMP', 'QUIET_MODE', 'FORCE_DOWNLOAD'])
+  if (env[k]) cfg[k] = env[k] === '1' ? 1 : 0;
+const cleanName = (s) => (s || '').replace(/[^\w.-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '').slice(0, 64);
+const NAME = cleanName(cfg.PUSH_SOURCE || os.hostname()) || 'unknown';
+
+const ARGO_FIXED = !!(cfg.ARGO_AUTH && cfg.ARGO_DOMAIN);
+const ARGO_ON = ARGO_FIXED || cfg.ARGO_TEMP;
+const KOMARI_ON = !!(cfg.KOMARI_SERVER && (cfg.KOMARI_TOKEN || cfg.KOMARI_AD_KEY));
+
+// .so 的 SHA256 写死在这里校验下载产物。amd64 三个是占位符，正式版构建后
+// 替换成真值；arm64 待填。未填（占位/空）时只警告跳过校验，不拦启动。
+const LIB_SHA256 = {
+  amd64: { sbx: '1303b4dbb8d8731fc61120facf5912d542f6607ed4050a1a7fe2d432d2a889cf', bot: '1933cce840e0514d8ccda54b984eb53e43a14c3016b89f5b82f9fe5f105679e0', komari: 'ed13f37d3fa49934e6f858aff91443501df829b1bbd1c6f3eeaf838042472819' },
+  arm64: { sbx: '', bot: '', komari: '' },
+};
+
+let UUID = '';
+let REALITY = null;         // { privateKey, publicKey }
+let CUR_IP = '';
+let ISP = '0.0';
+let ARGO_HOST = ARGO_FIXED ? cfg.ARGO_DOMAIN : '';
+let LINKS = [];
+let LAST_PUSH = null;       // Date，最近一次推送成功时刻（状态行显示）
+let stopping = false;
+// native 句柄与组件状态（Status 编码：0 运行 / 1 干净停 / 2 错误退出 / 3 未启动）
+const native = { sbx: null, bot: null, komari: null };
+const compStatus = { SB: 3, AG: 3, KO: 3 };
+const warnedCleanStop = new Set();
+
+const ts = () => new Date().toISOString().slice(11, 19);
+const log = (...a) => { if (!cfg.QUIET_MODE) console.log(ts(), ...a); };
+const warn = (...a) => { if (!cfg.QUIET_MODE) console.log(ts(), '[!]', ...a); };
+const fatal = (...a) => { console.error(...a); process.exit(1); };
+
+/* ---------------- 端口校验（同 singbox-js） ---------------- */
+function portEnabled(name, val) {
+  if (val === '' || val === '0') return 0;
+  if (!/^\d+$/.test(val)) fatal(`[配置] ${name}=${val} 不是数字，无法启动`);
+  const n = parseInt(val, 10);
+  if (n < 1 || n > 65535) fatal(`[配置] ${name}=${val} 超出 1-65535，无法启动`);
+  return n;
+}
+const PORTS = {
+  tuic: portEnabled('TUIC_PORT', cfg.TUIC_PORT),
+  hy2: portEnabled('HY2_PORT', cfg.HY2_PORT),
+  reality: portEnabled('REALITY_PORT', cfg.REALITY_PORT),
+  anytls: portEnabled('ANYTLS_PORT', cfg.ANYTLS_PORT),
+  argo: ARGO_ON ? portEnabled('ARGO_PORT', cfg.ARGO_PORT) : 0,
+};
+(function validatePorts() {
+  const seen = new Set();
+  for (const [name, p] of Object.entries(PORTS)) {
+    if (!p) continue;
+    if (seen.has(p)) fatal(`[配置] 端口 ${p} 被重复启用，无法启动`);
+    seen.add(p);
+  }
+  if (ARGO_ON && !PORTS.argo) fatal('[配置] Argo 已启用但 ARGO_PORT 为空/0，无法启动');
+  if (!PORTS.tuic && !PORTS.hy2 && !PORTS.reality && !PORTS.anytls && !ARGO_ON) {
+    fatal('[配置] 没有启用任何端口（直连全为空且 Argo 没开），无法启动');
+  }
+})();
+const DIRECT_ON = !!(PORTS.tuic || PORTS.hy2 || PORTS.reality || PORTS.anytls);
+const CERT_ON = !!(PORTS.tuic || PORTS.hy2 || PORTS.anytls);
+
+/* ---------------- HTTP（只用标准库，浏览器 UA 防 Cloudflare 1010） ---------------- */
+const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+function download(url, dest, redirects = 5) {
+  return new Promise((resolve, reject) => {
+    const lib = url.startsWith('http:') ? http : https;
+    const req = lib.get(url, { headers: { 'User-Agent': BROWSER_UA } }, (res) => {
+      if ([301, 302, 303, 307, 308].includes(res.statusCode)) {
+        res.resume();
+        if (redirects <= 0) return reject(new Error('重定向过多'));
+        return resolve(download(new URL(res.headers.location, url).href, dest, redirects - 1));
+      }
+      if (res.statusCode !== 200) { res.resume(); return reject(new Error(`HTTP ${res.statusCode} ${url}`)); }
+      const out = fs.createWriteStream(dest);
+      res.pipe(out);
+      out.on('finish', () => out.close(() => resolve()));
+      out.on('error', reject);
+    });
+    req.setTimeout(300000, () => req.destroy(new Error('下载超时')));
+    req.on('error', reject);
+  });
+}
+function fetchText(url, timeoutMs = 5000) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, { headers: { 'User-Agent': BROWSER_UA } }, (res) => {
+      if (res.statusCode !== 200) { res.resume(); return reject(new Error('HTTP ' + res.statusCode)); }
+      let data = '';
+      res.on('data', (c) => { data += c; });
+      res.on('end', () => resolve(data));
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+  });
+}
+function postJson(url, token, obj) {
+  return new Promise((resolve, reject) => {
+    const body = JSON.stringify(obj);
+    const u = new URL(url);
+    const lib = u.protocol === 'http:' ? http : https;
+    const req = lib.request({
+      hostname: u.hostname, port: u.port || (u.protocol === 'http:' ? 80 : 443), path: u.pathname, method: 'POST',
+      headers: {
+        'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body), 'User-Agent': BROWSER_UA,
+      },
+    }, (res) => {
+      let data = '';
+      res.on('data', (c) => { data += c; });
+      res.on('end', () => (res.statusCode >= 200 && res.statusCode < 300) ? resolve(data) : reject(new Error(`HTTP ${res.statusCode}: ${data.slice(0, 120)}`)));
+    });
+    req.setTimeout(20000, () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+/* ---------------- .so 获取（本地优先 -> 缓存 -> 下载 + SHA256） ---------------- */
+const ARCH = (() => {
+  switch (process.arch) {
+    case 'x64': return 'amd64';
+    case 'arm64': return 'arm64';
+    default: return null;
+  }
+})();
+const sha256File = (p) => crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+// 返回写死的期望值；占位符/空 = 还没填，返回 '' 表示跳过校验
+function expectedSha(name) {
+  const v = (LIB_SHA256[ARCH] || {})[name] || '';
+  return /^[0-9a-f]{64}$/i.test(v) ? v.toLowerCase() : '';
+}
+async function acquireLib(name) {
+  const fileName = `${name}-linux-${ARCH}.so`;
+  const want = expectedSha(name);
+  if (!want) warn(`[native] ${fileName} 的 SHA256 还没填（占位/空），跳过校验`);
+  // 1) 本地预置：LIB_DIR 优先，其次 ./lib；带架构名和不带都认
+  const localDirs = [];
+  if (cfg.LIB_DIR) localDirs.push(path.resolve(__dirname, cfg.LIB_DIR));
+  localDirs.push(path.join(__dirname, 'lib'));
+  for (const dir of localDirs) {
+    for (const cand of [path.join(dir, fileName), path.join(dir, `${name}.so`)]) {
+      if (fs.existsSync(cand) && fs.statSync(cand).size > 0) {
+        if (want && sha256File(cand) !== want) {
+          warn(`[native] 本地 ${cand} 与写死的 SHA256 不一致，仍按本地预置使用（确认是你要的版本）`);
+        }
+        log(`[native] ${name} 用本地文件 ${cand}`);
+        return cand;
+      }
+    }
+  }
+  // 2) 缓存 .npm/native/
+  const cacheDir = path.join(FP, 'native');
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const cached = path.join(cacheDir, fileName);
+  if (!cfg.FORCE_DOWNLOAD && fs.existsSync(cached) && fs.statSync(cached).size > 0) {
+    if (!want || sha256File(cached) === want) {
+      log(`[native] ${name} 用缓存 ${cached}`);
+      return cached;
+    }
+    warn(`[native] 缓存 ${fileName} SHA256 不一致，重新下载`);
+  }
+  // 3) 下载（先落临时文件，校验通过才改名进缓存，半截文件不进缓存）
+  const url = `${cfg.LIB_BASE_URL.replace(/\/+$/, '')}/${fileName}`;
+  const tmp = cached + '.tmp-' + crypto.randomBytes(3).toString('hex');
+  log(`[下载] ${fileName} <- ${url}`);
+  try {
+    await download(url, tmp);
+    if (!fs.statSync(tmp).size) throw new Error('下载为空');
+    if (want && sha256File(tmp) !== want) throw new Error('SHA256 校验失败，拒绝使用');
+    fs.chmodSync(tmp, 0o755);
+    fs.renameSync(tmp, cached);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw e;
+  }
+  log(`[下载] ${fileName} 完成`);
+  return cached;
+}
+
+/* ---------------- koffi 加载与导出绑定 ----------------
+ * Start 类函数按接口约定是非阻塞的（Go 侧内部 goroutine 跑主体），同步
+ * 调用只阻塞到 Go 侧完成初始化就返回：实测 StartSingBox 首轮约 140ms、
+ * 后续约 5ms（同步绑端口），bot/komari 是起 goroutine 后立即返回。
+ * 阻塞风险评估：同步调用期间 Node 事件循环停转，HTTP/看门狗/推送都等着，
+ * 所以前提是 Go 侧绝不能在 Start 里等网络/等隧道建好才返回（接口已约定
+ * 非阻塞）；本脚本不给 Go 注册任何 JS 回调，Go goroutine 在自己的线程上
+ * 跑、不需要 Node 事件循环，不存在回调重入死锁。Status 是纯读状态，
+ * 5 秒 poll 一次同步调无压力。若将来某个 Start 可能长时间阻塞，应改用
+ * koffi 的 func.async（在 libuv 线程池里调）而不是同步调。 */
+let koffi = null;
+function loadKoffi() {
+  if (koffi) return koffi;
+  try {
+    koffi = require('koffi');
+  } catch (e) {
+    fatal(`[native] 加载 koffi 失败（${e.message}）。本版唯一 npm 依赖是 koffi，` +
+      '请先在脚本目录执行 npm install；平台装不了 koffi 就改用 Python 版。');
+  }
+  return koffi;
+}
+// 绑定一个 .so 的导出；缺导出直接 fatal 并点名（多半是拿了旧版/POC .so）
+function bindLib(libPath, label, sigs) {
+  let lib;
+  try {
+    lib = loadKoffi().load(libPath);
+  } catch (e) {
+    fatal(`[native] 加载 ${label}（${libPath}）失败: ${e.message}` +
+      '（架构不对或文件损坏？确认 .so 与本机架构一致）');
+  }
+  const out = {};
+  for (const [key, sig] of Object.entries(sigs)) {
+    try {
+      out[key] = lib.func(sig);
+    } catch (e) {
+      fatal(`[native] ${label} 缺少导出 ${sig}（${e.message}）。` +
+        '这份 .so 不是完整版构建（POC 版就没有 Status/Generate 导出），请换完整版 .so。');
+    }
+  }
+  return out;
+}
+
+/* ---------------- 身份（UUID / Reality 密钥 / 自签证书，只生成一次） ---------------- */
+function loadUuid() {
+  if (cfg.UUID) { UUID = cfg.UUID; return; }
+  const f = path.join(FP, 'uuid.txt');
+  try { UUID = fs.readFileSync(f, 'utf8').trim(); } catch {}
+  if (!UUID) {
+    UUID = crypto.randomUUID();
+    fs.writeFileSync(f, UUID, { mode: 0o600 });
+    log('[UUID] 首次生成并保存:', UUID);
+  }
+}
+function ensureCert() {
+  const cert = path.join(FP, 'cert.pem');
+  const key = path.join(FP, 'private.key');
+  const ok = (p) => { try { return fs.statSync(p).size > 0; } catch { return false; } };
+  if (ok(cert) && ok(key)) { try { fs.chmodSync(key, 0o600); } catch {} return; }
+  // 调 sbx.so 生成，不 exec 外部命令、不用写死的共享私钥
+  const rc = native.sbx.GenerateTLSKeyPair(JSON.stringify({ certPath: cert, keyPath: key, serverName: 'bing.com' }));
+  if ((rc !== 0 && rc !== 10) || !ok(cert) || !ok(key)) fatal(`[证书] GenerateTLSKeyPair 失败（rc=${rc}），无法启动`);
+  try { fs.chmodSync(key, 0o600); } catch {}
+  log('[证书] 自签证书已生成并保存');
+}
+function loadRealityKeys() {
+  const f = path.join(FP, 'key.txt');
+  let text = '';
+  try { text = fs.readFileSync(f, 'utf8'); } catch {}
+  if (!text) {
+    const rc = native.sbx.GenerateRealityKeyPair(JSON.stringify({ keyPath: f }));
+    if (rc !== 0 && rc !== 10) fatal(`[密钥] GenerateRealityKeyPair 失败（rc=${rc}），无法启动`);
+    try { fs.chmodSync(f, 0o600); } catch {}
+    text = fs.readFileSync(f, 'utf8');
+    log('[密钥] Reality 密钥对已生成并保存');
+  }
+  const priv = (text.match(/PrivateKey:\s*(\S+)/) || [])[1];
+  const pub = (text.match(/PublicKey:\s*(\S+)/) || [])[1];
+  if (!priv || !pub) fatal('[密钥] Reality 密钥读取失败（key.txt 损坏？），无法启动');
+  REALITY = { privateKey: priv, publicKey: pub };
+}
+
+/* ---------------- 公网 IP / ISP（同 singbox-js） ---------------- */
+const validIpv4 = (ip) => {
+  const p = ip.split('.');
+  return p.length === 4 && p.every((x) => /^\d+$/.test(x) && Number(x) <= 255);
+};
+const validIpv6 = (ip) => (ip.match(/:/g) || []).length >= 2 && /^[0-9a-fA-F:.]+$/.test(ip);
+async function getPublicIp() {
+  for (const u of ['https://ipv4.ip.sb', 'https://api.ipify.org', 'https://ipv4.icanhazip.com']) {
+    try { const ip = (await fetchText(u)).replace(/\s/g, ''); if (validIpv4(ip)) return ip; } catch {}
+  }
+  // 纯 AAAA 探测站：没 v6 的机器必然拿不到，不会误报
+  for (const u of ['https://api6.ipify.org', 'https://ipv6.ip.sb', 'https://v6.ident.me']) {
+    try { const ip = (await fetchText(u)).replace(/\s/g, ''); if (validIpv6(ip)) return ip; } catch {}
+  }
+  return '';
+}
+async function fetchIsp() {
+  try {
+    const j = JSON.parse(await fetchText('https://speed.cloudflare.com/meta'));
+    const isp = `${j.country || ''}-${j.colo || j.asn || ''}`;
+    ISP = (!isp || isp === '-' || isp === '0.0-') ? '0.0' : isp;
+  } catch { ISP = '0.0'; }
+  return ISP;
+}
+
+/* ---------------- sing-box 配置（直连同 singbox-js，Argo 改 VMess+WS） ---------------- */
+function buildConfig() {
+  const inbounds = [];
+  const cert = path.join(FP, 'cert.pem');
+  const key = path.join(FP, 'private.key');
+  if (PORTS.tuic) {
+    inbounds.push({
+      type: 'tuic', listen: '::', listen_port: PORTS.tuic,
+      users: [{ uuid: UUID, password: UUID }],
+      congestion_control: 'bbr',
+      tls: { enabled: true, alpn: ['h3'], certificate_path: cert, key_path: key },
+    });
+  }
+  if (PORTS.hy2) {
+    inbounds.push({
+      type: 'hysteria2', listen: '::', listen_port: PORTS.hy2,
+      users: [{ password: UUID }],
+      masquerade: 'https://bing.com',
+      tls: { enabled: true, alpn: ['h3'], certificate_path: cert, key_path: key },
+    });
+  }
+  if (PORTS.reality) {
+    inbounds.push({
+      type: 'vless', listen: '::', listen_port: PORTS.reality,
+      users: [{ uuid: UUID, flow: 'xtls-rprx-vision' }],
+      tls: {
+        enabled: true, server_name: 'www.nazhumi.com',
+        reality: {
+          enabled: true,
+          handshake: { server: 'www.nazhumi.com', server_port: 443 },
+          private_key: REALITY.privateKey, short_id: [''],
+        },
+      },
+    });
+  }
+  if (PORTS.anytls) {
+    inbounds.push({
+      type: 'anytls', listen: '::', listen_port: PORTS.anytls,
+      users: [{ password: UUID }],
+      tls: { enabled: true, server_name: 'www.bing.com', certificate_path: cert, key_path: key },
+    });
+  }
+  if (ARGO_ON) {
+    // Argo 的 VMess+WS 入站：只听本机，TLS 在 CF 边缘终结，本地不配证书。
+    // 链接 path 不能带 ?ed=2560：sing-box 按全路径精确匹配会 404，
+    // 早数据走 Sec-WebSocket-Protocol 头。
+    inbounds.push({
+      type: 'vmess', listen: '127.0.0.1', listen_port: PORTS.argo,
+      users: [{ uuid: UUID, alterId: 0 }],
+      transport: { type: 'ws', path: '/vmess-argo', max_early_data: 2560, early_data_header_name: 'Sec-WebSocket-Protocol' },
+    });
+  }
+  return { log: { disabled: true }, inbounds, outbounds: [{ type: 'direct' }] };
+}
+
+/* ---------------- 链接（直连同 singbox-js 格式，Argo 为 VMess） ---------------- */
+function buildLinks() {
+  const links = [];
+  const host = CUR_IP ? (CUR_IP.includes(':') ? `[${CUR_IP}]` : CUR_IP) : '';
+  if (host && PORTS.tuic) {
+    links.push(`tuic://${UUID}:${UUID}@${host}:${PORTS.tuic}?sni=www.bing.com&alpn=h3&congestion_control=bbr&allowInsecure=1#TUIC-${ISP}`);
+  }
+  if (host && PORTS.hy2) {
+    links.push(`hysteria2://${UUID}@${host}:${PORTS.hy2}/?sni=www.bing.com&insecure=1#Hysteria2-${ISP}`);
+  }
+  if (host && PORTS.reality) {
+    links.push(`vless://${UUID}@${host}:${PORTS.reality}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.nazhumi.com&fp=firefox&pbk=${REALITY.publicKey}&type=tcp#Reality-${ISP}`);
+  }
+  if (host && PORTS.anytls) {
+    links.push(`anytls://${UUID}@${host}:${PORTS.anytls}?security=tls&sni=www.bing.com&insecure=1#AnyTLS-${ISP}`);
+  }
+  if (ARGO_ON && ARGO_HOST) {
+    const vmess = {
+      v: '2', ps: `Argo-${ISP}`, add: cfg.CFIP || ARGO_HOST, port: '443', id: UUID,
+      aid: '0', scy: 'auto', net: 'ws', type: 'none', host: ARGO_HOST,
+      path: '/vmess-argo', tls: 'tls', sni: ARGO_HOST, fp: 'firefox',
+    };
+    links.push('vmess://' + Buffer.from(JSON.stringify(vmess)).toString('base64'));
+  }
+  if (!cfg.QUIET_MODE && links.length) {
+    fs.writeFileSync(path.join(FP, 'list.txt'), links.join('\n') + '\n', { mode: 0o600 });
+    fs.writeFileSync(path.join(FP, 'sub.txt'), Buffer.from(links.join('\n') + '\n').toString('base64'), { mode: 0o600 });
+  }
+  return links;
+}
+
+/* ---------------- 推送到 cf-node-hub（全量快照） ---------------- */
+async function pushLinks(why) {
+  if (!cfg.PUSH_TOKEN) return;
+  if (!LINKS.length) { warn(`[推送] 暂无链接可推（${why}）`); return; }
+  for (let i = 1; i <= 3; i++) {
+    try {
+      const resp = await postJson(cfg.PUSH_HUB + '/push', cfg.PUSH_TOKEN, { source: NAME, links: LINKS });
+      if (!resp.includes('"ok":true')) throw new Error(resp.slice(0, 120) || '无响应');
+      LAST_PUSH = new Date();
+      log(`[推送] 已推送 [${NAME}] ${LINKS.length} 条节点到 cf-node-hub（${why}）`);
+      return;
+    } catch (e) {
+      warn(`[推送] 第 ${i} 次失败: ${e.message}`);
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  }
+  warn('[推送] 推送失败（已重试 3 次），不影响代理运行，下个周期再试');
+}
+
+/* ---------------- Argo 临时隧道域名抓取（轮询 argo.log） ---------------- */
+function pollArgoLog() {
+  const logFile = path.join(FP, 'argo.log');
+  setInterval(() => {
+    if (stopping) return;
+    let tail = '';
+    try {
+      const buf = fs.readFileSync(logFile);
+      tail = buf.subarray(Math.max(0, buf.length - 65536)).toString('utf8');
+    } catch { return; }
+    // 真临时域名是多单词连字符形式；排除 api.trycloudflare.com（建隧道 API 地址）。
+    // 取最后一个匹配 = 日志里最新出现的域名。
+    const all = [...tail.matchAll(/https:\/\/((?!api\.)[a-z0-9]+(?:-[a-z0-9]+)+\.trycloudflare\.com)/g)];
+    const host = all.length ? all[all.length - 1][1] : '';
+    if (host && host !== ARGO_HOST) {
+      ARGO_HOST = host;
+      log(`[Argo] 临时隧道域名: ${ARGO_HOST}`);
+      LINKS = buildLinks();
+      pushLinks('临时域名就绪');
+    }
+  }, 2000);
+}
+
+/* ---------------- 看门狗：Status=2 错误退出 -> fatal 整进程 ---------------- */
+function startWatchdog() {
+  setInterval(() => {
+    if (stopping) return;
+    const checks = [];
+    if (native.bot) checks.push(['AG', 'cloudflared', () => native.bot.CloudflaredStatus()]);
+    if (native.komari) checks.push(['KO', 'Komari', () => native.komari.KomariStatus()]);
+    for (const [short, label, fn] of checks) {
+      let st;
+      try { st = fn(); } catch (e) { fatal(`[看门狗] ${label} Status 调用出错: ${e.message}`); }
+      compStatus[short] = st;
+      if (st === 2) {
+        fatal(`[看门狗] ${label} 已错误退出（Status=2），整进程退出等平台拉起` +
+          (label === 'cloudflared' && !ARGO_FIXED ? '（临时隧道日志看 .npm/argo.log）' : ''));
+      }
+      if (st === 1 && !warnedCleanStop.has(short)) {
+        warnedCleanStop.add(short);
+        warn(`[看门狗] ${label} 已干净停止（Status=1），不再提供服务；需要恢复请重启整进程`);
+      }
+    }
+  }, 5000);
+}
+
+/* ---------------- HTTP 小服务（健康检查 + 本地订阅） ---------------- */
+function startHttp() {
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/sub') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(Buffer.from(LINKS.join('\n')).toString('base64'));
+    } else if (req.url === '/links') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(LINKS.join('\n'));
+    } else {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('ok');
+    }
+  });
+  srv.listen(cfg.PORT, () => log(`[http] 健康检查/订阅服务监听 :${cfg.PORT}（/sub /links）`));
+  srv.on('error', (e) => warn('[http] 监听失败:', e.message));
+}
+
+/* ---------------- 安静模式状态行 ---------------- */
+function statusLine() {
+  const parts = [`SB${compStatus.SB === 0 ? '✓' : '✗'}`];
+  if (ARGO_ON) parts.push(`AG${compStatus.AG === 0 ? '✓' : '✗'}`);
+  if (KOMARI_ON) parts.push(`KO${compStatus.KO === 0 ? '✓' : '✗'}`);
+  let body = `[主循环] ${parts.join(' ')}`;
+  if (cfg.PUSH_TOKEN) {
+    const hhmm = LAST_PUSH
+      ? `${String(LAST_PUSH.getHours()).padStart(2, '0')}:${String(LAST_PUSH.getMinutes()).padStart(2, '0')}`
+      : '--:--';
+    body += ` · 已推送 ${hhmm}`;
+  }
+  body += ' · 每小时推送一次';
+  return `\x1b[1;32m${body}\x1b[0m`;
+}
+
+/* ---------------- 主流程 ---------------- */
+async function main() {
+  if ((cfg.ARGO_AUTH && !cfg.ARGO_DOMAIN) || (!cfg.ARGO_AUTH && cfg.ARGO_DOMAIN)) {
+    warn('[Argo] ARGO_AUTH 和 ARGO_DOMAIN 要一起填，只填一个，固定隧道不生效' + (cfg.ARGO_TEMP ? '，走临时隧道' : ''));
+  }
+  if (cfg.KOMARI_SERVER && cfg.KOMARI_TOKEN && cfg.KOMARI_AD_KEY) {
+    warn('[Komari] TOKEN 和自动发现密钥都填了，优先用 TOKEN，自动发现不生效');
+  } else if (!KOMARI_ON && (cfg.KOMARI_SERVER || cfg.KOMARI_TOKEN || cfg.KOMARI_AD_KEY)) {
+    warn('[Komari] KOMARI_SERVER 必填，且要再配 KOMARI_TOKEN 或 KOMARI_AD_KEY 其一，没配全，跳过 Komari');
+  }
+  log(`[启动] 机器名=${NAME} TUIC=${PORTS.tuic || '关'} HY2=${PORTS.hy2 || '关'} Reality=${PORTS.reality || '关'} AnyTLS=${PORTS.anytls || '关'} Argo=${ARGO_ON ? (ARGO_FIXED ? '固定(' + cfg.ARGO_DOMAIN + ')' : '临时') : '关'} Komari=${KOMARI_ON ? '开' : '关'} 推送=${cfg.PUSH_TOKEN ? '开' : '关'}`);
+  startHttp(); // 先占住平台端口，健康检查别超时
+
+  if (!ARCH) fatal(`不支持的架构: ${process.arch}（.so 只提供 amd64/arm64）`);
+  // 只取用得上的 .so：sbx 必需，bot 只在 Argo 开时，komari 只在 Komari 开时
+  const libPaths = {};
+  try {
+    libPaths.sbx = await acquireLib('sbx');
+    if (ARGO_ON) libPaths.bot = await acquireLib('bot');
+    if (KOMARI_ON) libPaths.komari = await acquireLib('komari');
+  } catch (e) {
+    fatal(`[native] .so 获取失败: ${e.message}（检查 LIB_BASE_URL / 网络，或把 .so 预置到 LIB_DIR / ./lib）`);
+  }
+
+  // sbx 的 Generate 导出只在真要生成时才绑：证书/密钥已有时旧 .so 也能跑，
+  // 缺导出时在生成那一步给清晰报错（见 bindLib）。
+  const sbxSigs = { StartSingBox: 'int StartSingBox(str)', StopSingBox: 'int StopSingBox()' };
+  const certFile = path.join(FP, 'cert.pem');
+  const keyFile = path.join(FP, 'private.key');
+  const certReady = [certFile, keyFile].every((p) => { try { return fs.statSync(p).size > 0; } catch { return false; } });
+  if (CERT_ON && !certReady) sbxSigs.GenerateTLSKeyPair = 'int GenerateTLSKeyPair(str)';
+  if (PORTS.reality && !fs.existsSync(path.join(FP, 'key.txt'))) {
+    sbxSigs.GenerateRealityKeyPair = 'int GenerateRealityKeyPair(str)';
+  }
+  native.sbx = bindLib(libPaths.sbx, 'sbx.so', sbxSigs);
+
+  loadUuid();
+  if (CERT_ON) ensureCert();
+  if (PORTS.reality) loadRealityKeys();
+
+  CUR_IP = await getPublicIp();
+  if (!CUR_IP && DIRECT_ON) fatal('[IP] 取不到公网 IP（IPv4、IPv6 都失败），直连端口已启用，无法启动');
+  if (!CUR_IP) warn('[IP] 取不到公网 IP，Argo-only 继续运行');
+  else log(`[IP] 当前公网 ${CUR_IP.includes(':') ? 'IPv6' : 'IPv4'}: ${CUR_IP}`);
+  await fetchIsp();
+
+  const configPath = path.join(FP, 'config.json');
+  fs.writeFileSync(configPath, JSON.stringify(buildConfig(), null, 2), { mode: 0o600 });
+  // config 传配置文件路径（同 POC 接口），workingDir 指 .npm
+  const rcSb = native.sbx.StartSingBox(JSON.stringify({ config: configPath, workingDir: FP }));
+  if (rcSb !== 0) fatal(`[sing-box] StartSingBox 失败（rc=${rcSb}），无法启动（配置在 .npm/config.json）`);
+  compStatus.SB = 0;
+  log('[sing-box] 已在进程内启动');
+
+  if (ARGO_ON) {
+    native.bot = bindLib(libPaths.bot, 'bot.so', {
+      StartCloudflared: 'int StartCloudflared(str)',
+      StopCloudflared: 'int StopCloudflared()',
+      CloudflaredStatus: 'int CloudflaredStatus()',
+    });
+    let args;
+    if (ARGO_FIXED) {
+      args = ['tunnel', '--edge-ip-version', 'auto', '--no-autoupdate', 'run', '--token', cfg.ARGO_AUTH];
+      log(`[Argo] 固定隧道启动中，域名: ${cfg.ARGO_DOMAIN}`); // token 不打日志
+    } else {
+      // 删旧日志再启：免得抓到上次运行的旧域名
+      try { fs.unlinkSync(path.join(FP, 'argo.log')); } catch {}
+      args = ['tunnel', '--edge-ip-version', 'auto', '--no-autoupdate', '--protocol', 'http2',
+        '--logfile', path.join(FP, 'argo.log'), '--url', `http://localhost:${PORTS.argo}`];
+      log('[Argo] 临时隧道启动中，域名抓取轮询 .npm/argo.log');
+    }
+    const rcAg = native.bot.StartCloudflared(JSON.stringify({ args }));
+    if (rcAg !== 0) fatal(`[Argo] StartCloudflared 失败（rc=${rcAg}），无法启动`);
+    compStatus.AG = 0;
+    if (!ARGO_FIXED) pollArgoLog();
+  }
+
+  if (KOMARI_ON) {
+    native.komari = bindLib(libPaths.komari, 'komari.so', {
+      StartKomari: 'int StartKomari(str)',
+      KomariStatus: 'int KomariStatus()',
+      // 无 Stop：Komari 没有进程内停机 API，停它等于停整进程（信号处理里注明）
+    });
+    // --disable-auto-update 防它自更新时 os.Exit 带走整进程；
+    // --disable-web-ssh 防 Web SSH spawn shell 子进程破单进程纯度。
+    // 自动发现身份文件落在 cwd，已 chdir 到 .npm（见文件头处理）。
+    const args = ['-e', cfg.KOMARI_SERVER, '--disable-auto-update', '--disable-web-ssh'];
+    if (cfg.KOMARI_TOKEN) args.push('-t', cfg.KOMARI_TOKEN);
+    else args.push('--auto-discovery', cfg.KOMARI_AD_KEY);
+    const rcKo = native.komari.StartKomari(JSON.stringify({ args }));
+    if (rcKo !== 0) fatal(`[Komari] StartKomari 失败（rc=${rcKo}），无法启动`);
+    compStatus.KO = 0;
+    log('[Komari] 已在进程内启动');
+  }
+
+  LINKS = buildLinks();
+  if (LINKS.length) log('[链接]\n' + LINKS.join('\n'));
+  await pushLinks('启动');
+  setInterval(() => {
+    (async () => {
+      const ip = await getPublicIp();
+      if (ip && ip !== CUR_IP) { CUR_IP = ip; await fetchIsp(); LINKS = buildLinks(); }
+      pushLinks('每小时');
+    })();
+  }, 3600 * 1000);
+  startWatchdog();
+  log('[主循环] 运行中：进程内三组件 + 看门狗 + 每小时推送');
+  if (cfg.QUIET_MODE) {
+    console.log(statusLine());
+    setInterval(() => {
+      if (process.stdout.isTTY) process.stdout.write('\r\x1b[K' + statusLine());
+    }, 60 * 1000);
+  }
+}
+
+function shutdown() {
+  if (stopping) return;
+  stopping = true;
+  // 尽量优雅停：cloudflared / sing-box 有 Stop 就调；Komari 无 Stop，
+  // 随整进程退出（这正是它的停机语义）。
+  try { if (native.bot) native.bot.StopCloudflared(); } catch {}
+  try { if (native.sbx) native.sbx.StopSingBox(); } catch {}
+  setTimeout(() => process.exit(0), 300);
+}
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
+
+main().catch((e) => { console.error('[致命错误]', e.message); process.exit(1); });

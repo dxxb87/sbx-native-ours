@@ -1,0 +1,1 @@
+{"dependencies":{"koffi":"^3.5.1"},"description":"单进程 native 版 sing-box 节点脚本（Node 入口，koffi 加载 sbx/bot/komari .so）","engines":{"node":">=18"},"main":"index.js","name":"sbx-native-ours","private":true,"scripts":{"start":"node index.js"},"version":"1.0.0"}
