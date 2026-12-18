@@ -33,7 +33,7 @@
  *   CFIP           Argo 优选地址：默认 cookiebot.com，只套 Argo 链接的地址处，
  *                  sni/host 保持隧道域名；显式填空 = 不用优选
  *   UUID           不填自动生成存 .npm/uuid.txt
- *   PORT           平台 HTTP 端口，默认 3000：/ 健康检查、/sub、/links
+ *   PORT           平台 HTTP 端口，默认 3000：/ 伪装页面（兼健康检查）、/sub、/links
  *   QUIET_MODE     1 = 安静模式（默认）：无例行日志，终端只有一行 [主循环]
  *                  状态；0 = 日志模式（排障用；临时隧道 argo.log 两种模式都写，
  *                  抓域名靠它）
@@ -86,7 +86,7 @@ const cfg = {
   PORT: parseInt(env.PORT || '3000', 10) || 3000,
   QUIET_MODE: 1,   // 1 = 安静模式，0 = 日志模式
   FORCE_DOWNLOAD: 0,  // 1 = 强制重新下载 .so（排障用），0 = 用缓存
-  // 占位地址，待确认正式 Release 后改这里（或用环境变量覆盖）
+  // 默认 v0.1.0 Release，环境变量可覆盖
   LIB_BASE_URL: env.LIB_BASE_URL || 'https://github.com/dxxb87/sbx-native-ours/releases/download/v0.1.0',
   LIB_DIR: env.LIB_DIR || '',
 };
@@ -528,18 +528,22 @@ function startWatchdog() {
   }, 5000);
 }
 
+// 伪装页面：根路径/未知路径返回这个静态页（纯内嵌，无外部资源）
+const FAKE_PAGE_HTML = "<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>小工具箱 · 在线工具与状态</title>\n<style>\nbody{margin:0;font-family:-apple-system,\"Segoe UI\",\"PingFang SC\",\"Microsoft YaHei\",sans-serif;background:#f6f7f9;color:#222}\n.wrap{max-width:760px;margin:0 auto;padding:48px 20px}\nh1{font-size:28px;margin:0 0 8px}\n.sub{color:#666;margin:0 0 32px}\n.card{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:20px 24px;margin-bottom:16px}\n.card h2{font-size:17px;margin:0 0 6px}\n.card p{margin:0;color:#555;line-height:1.6}\n.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#22c55e;margin-right:8px}\na{color:#2563eb;text-decoration:none}\na:hover{text-decoration:underline}\n.links a{margin-right:18px}\nfooter{color:#999;font-size:13px;margin-top:36px;text-align:center}\n</style>\n</head>\n<body>\n<div class=\"wrap\">\n<h1>小工具箱</h1>\n<p class=\"sub\">一些日常在线小工具，打开就能用，不用注册。</p>\n<div class=\"card\"><h2><span class=\"dot\"></span>服务状态</h2><p>全部服务运行正常，最近一次巡检无异常。</p></div>\n<div class=\"card\"><h2>常用工具</h2><p class=\"links\"><a href=\"#\">时间戳转换</a><a href=\"#\">JSON 格式化</a><a href=\"#\">文本对比</a><a href=\"#\">二维码生成</a></p></div>\n<div class=\"card\"><h2>关于</h2><p>个人维护的小站，工具都在浏览器本地运行，不收集任何数据。有问题欢迎留言反馈。</p></div>\n<footer>© 2026 小工具箱 · 由一台小服务器默默运行</footer>\n</div>\n</body>\n</html>\n";
+
 /* ---------------- HTTP 小服务（健康检查 + 本地订阅） ---------------- */
 function startHttp() {
   const srv = http.createServer((req, res) => {
-    if (req.url === '/sub') {
+    const urlPath = (req.url || '/').split('?')[0];
+    if (urlPath === '/sub') {
       res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end(Buffer.from(LINKS.join('\n')).toString('base64'));
-    } else if (req.url === '/links') {
+    } else if (urlPath === '/links') {
       res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end(LINKS.join('\n'));
     } else {
-      res.writeHead(200, { 'Content-Type': 'text/plain' });
-      res.end('ok');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(FAKE_PAGE_HTML);
     }
   });
   srv.listen(cfg.PORT, () => log(`[http] 健康检查/订阅服务监听 :${cfg.PORT}（/sub /links）`));
