@@ -39,7 +39,7 @@
  *                  抓域名靠它）
  *   FORCE_DOWNLOAD 1 = 忽略 .npm/native 缓存、强制重新下载 .so（排障用；
  *                  LIB_DIR / ./lib 里预置的本地 .so 仍优先）
- *   LIB_BASE_URL   .so 下载基址（占位，待确认正式 Release 地址）
+ *   LIB_BASE_URL   .so 下载基址（默认 v0.1.0 Release）
  *   LIB_DIR        本地 .so 目录，填了优先用里面的（sbx-linux-<arch>.so
  *                  或 sbx.so 命名都认），其次 ./lib，最后才下载
  *
@@ -87,7 +87,7 @@ const cfg = {
   QUIET_MODE: 1,   // 1 = 安静模式，0 = 日志模式
   FORCE_DOWNLOAD: 0,  // 1 = 强制重新下载 .so（排障用），0 = 用缓存
   // 占位地址，待确认正式 Release 后改这里（或用环境变量覆盖）
-  LIB_BASE_URL: env.LIB_BASE_URL || 'https://github.com/dxxb87/sbx-native-ours/releases/download/v1.0.0',
+  LIB_BASE_URL: env.LIB_BASE_URL || 'https://github.com/dxxb87/sbx-native-ours/releases/download/v0.1.0',
   LIB_DIR: env.LIB_DIR || '',
 };
 // 开关优先级：先看环境变量，填了 1/0 就听环境变量的；没填才看上面代码里的数字
@@ -100,11 +100,10 @@ const ARGO_FIXED = !!(cfg.ARGO_AUTH && cfg.ARGO_DOMAIN);
 const ARGO_ON = ARGO_FIXED || cfg.ARGO_TEMP;
 const KOMARI_ON = !!(cfg.KOMARI_SERVER && (cfg.KOMARI_TOKEN || cfg.KOMARI_AD_KEY));
 
-// .so 的 SHA256 写死在这里校验下载产物。amd64 三个是占位符，正式版构建后
-// 替换成真值；arm64 待填。未填（占位/空）时只警告跳过校验，不拦启动。
+// .so 的 SHA256 写死在这里校验下载产物：v0.1.0 Release 的 SHA256SUMS 值，六个齐全。
 const LIB_SHA256 = {
-  amd64: { sbx: '1303b4dbb8d8731fc61120facf5912d542f6607ed4050a1a7fe2d432d2a889cf', bot: '1933cce840e0514d8ccda54b984eb53e43a14c3016b89f5b82f9fe5f105679e0', komari: 'ed13f37d3fa49934e6f858aff91443501df829b1bbd1c6f3eeaf838042472819' },
-  arm64: { sbx: '', bot: '', komari: '' },
+  amd64: { sbx: '29bdf6bcf480dacc45378b18749ca5e2bb804956cffa5716683908ab2e3ac0f5', bot: 'c94d7d7191968c9b6a099d4d1653033f210df18544f4747ab0f338a8c47d0f17', komari: '3d58a57ed18714b5480a7d187b7c8474174f3ff54563908f39b80a2cc3c14d84' },
+  arm64: { sbx: 'c31c3e49eb40ead2bb92d93255f3223f60a45c3b6bf549088e44ff74b2f5b3e2', bot: '0790e62e166e33bb931064dbce5ac0162d76ba632a821cd32141663690f13232', komari: '5987e9a1cf2724f57d3f27ff0dadedc21f9bded5212f6989748edf67603b5c01' },
 };
 
 let UUID = '';
