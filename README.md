@@ -64,7 +64,7 @@ ARGO_TEMP=1 PUSH_TOKEN=xxx PUSH_SOURCE=my-machine node index.js
 
 版本 pin：sing-box v1.14.8（tags `with_quic,with_utls`）、cloudflared 2026.12.2、komari-agent ea0c3a2。
 
-注意：脚本内当前钉的 amd64 hash 是本地构建产物；CI 环境不同，首次 Release 产物 hash 大概率不同，正式发布前须把脚本内 hash 更新为 Release 的 `SHA256SUMS.txt` 值（arm64 hash 同理首次 Release 后填入）。离线/自托管可把 `.so` 放 `LIB_DIR` 或脚本同目录 `lib/`。
+脚本内钉的是 v0.1.0 Release 的 `SHA256SUMS.txt` 值（amd64/arm64 六个齐全），默认从该 Release 下载。以后发新版 Release 时，须同步把脚本内 hash 与 `LIB_BASE_URL` 更新为新版的值。离线/自托管可把 `.so` 放 `LIB_DIR` 或脚本同目录 `lib/`。
 
 三库合计约 81MB（sbx 42MB + bot 30MB + komari 10MB），只下载用得上的：不开 Argo 不下 bot，不开 Komari 不下 komari。
 
