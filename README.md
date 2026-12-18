@@ -2,8 +2,6 @@
 
 参照 eooce/sbx-native 的单进程思路，但动态库全部自己编译：sing-box、cloudflared、Komari agent 三个 Go 程序编成 c-shared 动态库（`.so`），加载进 Python / Node 主进程的线程里运行，`ps` 只看到一个进程，没有常驻子进程。
 
-> 仓库名 `sbx-native-ours` 为占位，待确认；脚本里 `LIB_BASE_URL` 默认指向本仓库 Release，改名后同步改脚本默认值或用环境变量覆盖。
-
 ## 结构
 
 ```
@@ -52,7 +50,7 @@ ARGO_TEMP=1 PUSH_TOKEN=xxx PUSH_SOURCE=my-machine node index.js
 | `KOMARI_SERVER` | 空 | Komari 面板地址；再配 token 或自动发现密钥其一才跑 |
 | `KOMARI_TOKEN` / `KOMARI_AD_KEY` | 空 | 二选一，都填 TOKEN 优先 |
 | `UUID` | 空 | 空=自动生成存 `.npm/uuid.txt` 持久化 |
-| `PORT` | `3000` | 本地订阅 HTTP 端口：`/` 健康、`/sub`、`/links` |
+| `PORT` | `3000` | 本地订阅 HTTP 端口：`/` 伪装页面（兼健康检查）、`/sub`、`/links` |
 | `QUIET_MODE` | `1` | 1=安静模式一行状态，0=完整日志 |
 | `FORCE_DOWNLOAD` | `0` | 1=忽略 .so 缓存强制重下 |
 | `LIB_BASE_URL` | 本仓库 Release | .so 下载基址，可换自托管 |
@@ -82,4 +80,4 @@ ARGO_TEMP=1 PUSH_TOKEN=xxx PUSH_SOURCE=my-machine node index.js
 
 本地已验：三库编译、Python/Node 双入口全协议入站启动、VMess+WS 101 与协议链路（POC）、mock cf-node-hub 推送、看门狗真实触发退出、koffi 加载。
 
-待真机验证：临时隧道真实建隧道+抓域名+数据面（沙箱出口被 CF 403）、固定隧道、Komari 真面板上报、arm64 产物与 koffi arm64 包、CI 首次构建与 Release。
+待真机验证：临时隧道真实建隧道+抓域名+数据面（沙箱出口被 CF 拒）、固定隧道、Komari 真面板上报、arm64 产物与 koffi arm64 包。CI 首次构建与 v0.1.0 Release 已完成（amd64/arm64 双架构一次通过），干净目录只放 app.py 实测：三库从 Release 自动下载、SHA256 校验全过、进程内加载启动、看门狗在隧道失败时整进程退出码 1。
