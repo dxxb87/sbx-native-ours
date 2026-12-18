@@ -28,10 +28,9 @@ sbx-native-ours / python/app.py — 单进程 native 版节点脚本（Python �
   komari-linux-<arch>.so（x86_64→amd64，aarch64→arm64，其余架构
   没有构建，直接报错）。获取顺序：LIB_DIR 里有就用本地的，其次脚本
   同目录 lib/，再其次 .npm/native/ 缓存，都没有才从 LIB_BASE_URL 下载。
-  LIB_BASE_URL 默认值是占位（仓库名待确认，Release 建好后改这里或用
-  环境变量覆盖）。SHA256 写死在下面 LIB_SHA256 里：amd64 三个是占位符
-  （编完完整版 .so 后替换为真实值），arm64 是空字符串（待首次 Release
-  后填）；占位/空时跳过校验并打印警告，真实值填上后本地文件、缓存、
+  LIB_BASE_URL 默认指向本仓库 v0.1.0 Release，可用环境变量覆盖。
+  SHA256 写死在下面 LIB_SHA256 里（v0.1.0 Release 的 SHA256SUMS 值，
+  amd64/arm64 六个齐全）；本地文件、缓存、
   新下载都校验，不符的下载直接丢弃、缓存不符自动重下。
   FORCE_DOWNLOAD=1 只忽略 .npm/native/ 缓存强制重下，不影响 LIB_DIR /
   lib/ 的本地文件（本地优先是排障/离线部署的口子）。
@@ -61,7 +60,7 @@ sbx-native-ours / python/app.py — 单进程 native 版节点脚本（Python �
                  原地刷新，非 TTY 只打一次，防管道写满卡死），致命错误
                  和校验警告始终打印；0 = 完整日志 + list.txt/sub.txt 落盘
   FORCE_DOWNLOAD 1 = 忽略 .npm/native/ 缓存、强制重新下载 .so（排障用）
-  LIB_BASE_URL   .so 下载基址（占位，仓库名待确认）
+  LIB_BASE_URL   .so 下载基址（默认 v0.1.0 Release）
   LIB_DIR        本地 .so 目录，填了优先用本地、不下载
                  （相对路径按脚本所在目录解析）
 
@@ -137,7 +136,7 @@ class Cfg:
     QUIET_MODE = 1   # 1 = 安静模式，0 = 日志模式
     FORCE_DOWNLOAD = 0  # 1 = 强制重新下载 .so，0 = 用缓存
     # 占位：仓库名待确认，Release 建好后改这里（或环境变量覆盖）
-    LIB_BASE_URL = env.get("LIB_BASE_URL") or "https://github.com/dxxb87/sbx-native-ours/releases/download/v1.0.0"
+    LIB_BASE_URL = env.get("LIB_BASE_URL") or "https://github.com/dxxb87/sbx-native-ours/releases/download/v0.1.0"
     LIB_DIR = env.get("LIB_DIR") or ""  # 本地 .so 目录，填了优先用本地不下载
     NAME = _clean_name(PUSH_SOURCE or socket.gethostname()) or "unknown"
 
@@ -149,15 +148,14 @@ for _k in ("ARGO_TEMP", "QUIET_MODE", "FORCE_DOWNLOAD"):
     if env.get(_k):
         setattr(Cfg, _k, 1 if env[_k] == "1" else 0)
 
-# .so 的 SHA256 钉校验：amd64 三个是占位符，编完完整版后替换为真实值；
-# arm64 空字符串 = 待首次 Release 后填。占位/空时跳过校验并警告（见文件头）
+# .so 的 SHA256 钉校验：v0.1.0 Release 的 SHA256SUMS 值，六个齐全
 LIB_SHA256 = {
-    "sbx-linux-amd64.so": "1303b4dbb8d8731fc61120facf5912d542f6607ed4050a1a7fe2d432d2a889cf",
-    "bot-linux-amd64.so": "1933cce840e0514d8ccda54b984eb53e43a14c3016b89f5b82f9fe5f105679e0",
-    "komari-linux-amd64.so": "ed13f37d3fa49934e6f858aff91443501df829b1bbd1c6f3eeaf838042472819",
-    "sbx-linux-arm64.so": "",
-    "bot-linux-arm64.so": "",
-    "komari-linux-arm64.so": "",
+    "sbx-linux-amd64.so": "29bdf6bcf480dacc45378b18749ca5e2bb804956cffa5716683908ab2e3ac0f5",
+    "bot-linux-amd64.so": "c94d7d7191968c9b6a099d4d1653033f210df18544f4747ab0f338a8c47d0f17",
+    "komari-linux-amd64.so": "3d58a57ed18714b5480a7d187b7c8474174f3ff54563908f39b80a2cc3c14d84",
+    "sbx-linux-arm64.so": "c31c3e49eb40ead2bb92d93255f3223f60a45c3b6bf549088e44ff74b2f5b3e2",
+    "bot-linux-arm64.so": "0790e62e166e33bb931064dbce5ac0162d76ba632a821cd32141663690f13232",
+    "komari-linux-arm64.so": "5987e9a1cf2724f57d3f27ff0dadedc21f9bded5212f6989748edf67603b5c01",
 }
 
 # --- 智能开关：填了才跑，不填不跑（同子进程版）---
