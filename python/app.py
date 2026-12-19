@@ -17,6 +17,8 @@ sbx-native-ours / python/app.py — 单进程 native 版节点脚本（Python �
     VMess 链接 path 不带 ?ed=2560（sing-box 服务端按全路径精确匹配，
     带查询串会 404，早数据走 Sec-WebSocket-Protocol 头）。
   - 新增 AnyTLS 直连入站（ANYTLS_PORT，默认关）。
+  - 新增 SOCKS5 直连入站（SOCKS_PORT，默认关）：TCP 明文代理，
+    用户名/密码都用 UUID，链接 socks5://UUID:UUID@地址:端口。
   - 没有 sshx、没有每日 05:00 全量重启；子进程保活拉起改为看门狗
     poll Status，错误退出（Status=2）主进程 os._exit(1) 靠平台拉起。
   - 下载对象从 sing-box/cloudflared/komari 二进制变成三个 .so，
@@ -41,6 +43,10 @@ sbx-native-ours / python/app.py — 单进程 native 版节点脚本（Python �
   HY2_PORT       Hysteria2 端口，默认 25618，空/0 = 不开
   REALITY_PORT   VLESS Reality 端口，空/0 = 不开
   ANYTLS_PORT    AnyTLS 端口，空/0 = 不开（默认关）
+  SOCKS_PORT     SOCKS5 端口（别名 SK5_PORT），空/0 = 不开（默认关）。
+                 TCP 明文、用户名/密码均为 UUID；可与 HY2/TUIC 的
+                 UDP 端口同号共用（平台须同时转发 TCP+UDP），
+                 不能与 Reality/AnyTLS/Argo 的 TCP 端口重号
   PUSH_HUB       cf-node-hub 地址，默认 https://jd.dsb.loc.cc
   PUSH_TOKEN     面板 token，填了才推送（启动 + 每小时 + 域名变化时）
   PUSH_SOURCE    本机在面板里的名字，空 = 主机名清理后使用
@@ -123,6 +129,7 @@ class Cfg:
     HY2_PORT = _env_or("HY2_PORT", env.get("SERVER_PORT") or "25618")
     REALITY_PORT = _env_or("REALITY_PORT", "")
     ANYTLS_PORT = _env_or("ANYTLS_PORT", "")
+    SOCKS_PORT = _env_or("SOCKS_PORT", env.get("SK5_PORT") or "")
     PUSH_HUB = env["PUSH_HUB"] if "PUSH_HUB" in env else "https://jd.dsb.loc.cc"
     PUSH_TOKEN = env.get("PUSH_TOKEN") or ""
     PUSH_SOURCE = env.get("PUSH_SOURCE") or ""  # 本机在面板里的名字，空 = 主机名清理
@@ -279,32 +286,38 @@ def port_enabled(name, val):
 
 
 PORTS = {}  # name -> int 或 None，validate_ports() 填充
-DIRECT_PORT_NAMES = ("TUIC_PORT", "HY2_PORT", "REALITY_PORT", "ANYTLS_PORT")
+# (变量名, 传输层)：UDP 与 TCP 可同号共用（如 HY2 与 SOCKS5 共用
+# 平台分配端口），同传输层重号才冲突
+DIRECT_PORT_NAMES = (("TUIC_PORT", "udp"), ("HY2_PORT", "udp"),
+                     ("REALITY_PORT", "tcp"), ("ANYTLS_PORT", "tcp"),
+                     ("SOCKS_PORT", "tcp"))
 
 
 def validate_ports():
     seen = {}
-    for name in DIRECT_PORT_NAMES:
+    for name, proto in DIRECT_PORT_NAMES:
         p = port_enabled(name, getattr(cfg, name))
         PORTS[name] = p
         if p is not None:
-            if p in seen:
-                fatal(f"[配置] 端口 {p} 被重复启用，无法启动")
-            seen[p] = name
+            if (proto, p) in seen:
+                fatal(f"[配置] {proto.upper()} 端口 {p} 被 {seen[(proto, p)]} "
+                      f"和 {name} 重复启用，无法启动")
+            seen[(proto, p)] = name
     PORTS["ARGO_PORT"] = None
     if ARGO_ON:
         p = port_enabled("ARGO_PORT", cfg.ARGO_PORT)
         if p is None:
             fatal("[配置] Argo 已启用但 ARGO_PORT 为空/0，无法启动")
-        if p in seen:
-            fatal(f"[配置] 端口 {p} 被重复启用，无法启动")
+        if ("tcp", p) in seen:
+            fatal(f"[配置] TCP 端口 {p} 被 {seen[('tcp', p)]} 和 ARGO_PORT "
+                  f"重复启用，无法启动")
         PORTS["ARGO_PORT"] = p
     if not direct_ports_on() and not ARGO_ON:
-        fatal("[配置] 没有启用任何端口（TUIC/HY2/REALITY/ANYTLS 全为空且 Argo 没开），无法启动")
+        fatal("[配置] 没有启用任何端口（直连全为空且 Argo 没开），无法启动")
 
 
 def direct_ports_on():
-    return any(PORTS.get(n) for n in DIRECT_PORT_NAMES)
+    return any(PORTS.get(n) for n, _ in DIRECT_PORT_NAMES)
 
 
 def http_port():
@@ -733,6 +746,16 @@ def build_config():
                     "certificate_path": str(FP / "cert.pem"),
                     "key_path": str(FP / "private.key")},
         })
+    if PORTS.get("SOCKS_PORT"):
+        # SOCKS5：TCP 明文代理，用户名/密码都用 UUID，绝不开无认证。
+        # 凭据与目标地址链路上可见，适合原生支持 SOCKS 的应用，
+        # 不适合当主力抗封锁节点
+        inbounds.append({
+            "type": "socks",
+            "listen": "::",
+            "listen_port": PORTS["SOCKS_PORT"],
+            "users": [{"username": UUID, "password": UUID}],
+        })
     if ARGO_ON and BOT_READY:
         # Argo 的 VMess+WS 入站：只听本机，TLS 在 CF 边缘终结，本地不配证书。
         # bot.so 没拿到时不放这个入站（没隧道听了也白听，链接也不生成）
@@ -782,6 +805,9 @@ def build_links():
         # 这里用 insecure=1，实测某客户端不认时改这里
         links.append(f"anytls://{UUID}@{host}:{PORTS['ANYTLS_PORT']}"
                      f"?security=tls&sni=www.bing.com&insecure=1#AnyTLS-{isp}")
+    if PORTS.get("SOCKS_PORT") and cur_ip:
+        links.append(f"socks5://{UUID}:{UUID}@{host}:{PORTS['SOCKS_PORT']}"
+                     f"#SOCKS5-{isp}")
     if ARGO_ON and BOT_STARTED and argo_host:
         # path 不带 ?ed=2560（那是 Xray 的玩法）：sing-box 服务端按全路径
         # 精确匹配，带查询串会 bad path 404；早数据走 Sec-WebSocket-Protocol 头
@@ -1072,6 +1098,7 @@ def start_http():
     public = bool(env.get("PORT")) or env.get("HTTP_PUBLIC") == "1"
     if public and http_port() in (PORTS.get("REALITY_PORT"),
                                    PORTS.get("ANYTLS_PORT"),
+                                   PORTS.get("SOCKS_PORT"),
                                    PORTS.get("ARGO_PORT")):
         warn("[http] PORT 与节点 TCP 端口冲突，跳过 HTTP 服务（不影响节点）")
         return None

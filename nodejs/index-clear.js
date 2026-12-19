@@ -29,6 +29,7 @@ const cfg = {
   P2: portVar('HY' + '2_PORT', env.SERVER_PORT || '25618'),
   P3: portVar('REA' + 'LITY_PORT', ''),
   P4: portVar('ANY' + 'TLS_PORT', ''),
+  P6: portVar('SOC' + 'KS_PORT', env.SK5_PORT || ''),
   PUSH_HUB: env.PUSH_HUB === undefined ? 'https://jd.dsb.loc.cc' : env.PUSH_HUB,
   PUSH_TOKEN: env.PUSH_TOKEN || '',
   PUSH_SOURCE: env.PUSH_SOURCE || '',
@@ -110,21 +111,26 @@ const PORTS = {
   p2: portEnabled(("H" + "Y2_PORT"), cfg.P2),
   p3: portEnabled(("REA" + "LITY_PORT"), cfg.P3),
   p4: portEnabled(("ANY" + "TLS_PORT"), cfg.P4),
+  p6: portEnabled(("SO" + "CKS_PORT"), cfg.P6),
   p5: CHAN_ON ? portEnabled(("AR" + "GO_PORT"), cfg.P5) : 0,
 };
+
+
+const PORT_PROTO = { p1: 'udp', p2: 'udp', p3: 'tcp', p4: 'tcp', p6: 'tcp', p5: 'tcp' };
 (function validatePorts() {
-  const seen = new Set();
+  const seen = new Map();
   for (const [name, p] of Object.entries(PORTS)) {
     if (!p) continue;
-    if (seen.has(p)) fatal(`[配置] 端口 ${p} 被重复启用，无法启动`);
-    seen.add(p);
+    const key = PORT_PROTO[name] + ':' + p;
+    if (seen.has(key)) fatal(`[配置] ${PORT_PROTO[name].toUpperCase()} 端口 ${p} 被 ${seen.get(key)} 和 ${name} 重复启用，无法启动`);
+    seen.set(key, name);
   }
   if (CHAN_ON && !PORTS.p5) fatal(("[配置] Ar" + "go 已启用但 AR" + "GO_PORT 为空/0，无法启动"));
-  if (!PORTS.p1 && !PORTS.p2 && !PORTS.p3 && !PORTS.p4 && !CHAN_ON) {
+  if (!PORTS.p1 && !PORTS.p2 && !PORTS.p3 && !PORTS.p4 && !PORTS.p6 && !CHAN_ON) {
     fatal(("[配置] 没有启用任何端口（直连全为空且 Ar" + "go 没开），无法启动"));
   }
 })();
-const DIRECT_ON = !!(PORTS.p1 || PORTS.p2 || PORTS.p3 || PORTS.p4);
+const DIRECT_ON = !!(PORTS.p1 || PORTS.p2 || PORTS.p3 || PORTS.p4 || PORTS.p6);
 const CERT_ON = !!(PORTS.p1 || PORTS.p2 || PORTS.p4);
 
 
@@ -415,6 +421,15 @@ function buildConfig() {
       tls: { enabled: true, server_name: 'www.bing.com', certificate_path: cert, key_path: key },
     });
   }
+  if (PORTS.p6) {
+
+
+
+    ins.push({
+      type: ("so" + "cks"), listen: '::', listen_port: PORTS.p6,
+      users: [{ username: UUID, password: UUID }],
+    });
+  }
   if (CHAN_ON && !CHAN_FAILED) {
 
 
@@ -443,6 +458,9 @@ function buildLinks() {
   }
   if (host && PORTS.p4) {
     links.push((("any" + "tls://") + `${UUID}` + "@" + `${host}` + ":" + `${PORTS.p4}` + ("?security=tls&sni=www.bing.com&insecure=1#Any" + "TLS-") + `${ISP}`));
+  }
+  if (host && PORTS.p6) {
+    links.push((("so" + "cks5://") + `${UUID}` + ":" + `${UUID}` + "@" + `${host}` + ":" + `${PORTS.p6}` + ("#SO" + "CKS5-") + `${ISP}`));
   }
   if (CHAN_ON && !CHAN_FAILED && CHAN_HOST) {
     const item = {
@@ -569,7 +587,7 @@ function startHttp() {
 
 
   const publicHttp = env.PORT !== undefined || env.HTTP_PUBLIC === '1';
-  if (publicHttp && [PORTS.p3, PORTS.p4, PORTS.p5].includes(cfg.PORT)) {
+  if (publicHttp && [PORTS.p3, PORTS.p4, PORTS.p6, PORTS.p5].includes(cfg.PORT)) {
     warn("[http] PORT 与服务 TCP 端口冲突，跳过 HTTP 服务（不影响服务）");
     return;
   }
@@ -625,7 +643,7 @@ async function main() {
   } else if (!MON_ON && (cfg.MON_SERVER || cfg.MON_TOKEN || cfg.MON_KEY)) {
     warn(("[mon] KOM" + "ARI_SERVER 必填，且要再配 KOM" + "ARI_TOKEN 或 KOM" + "ARI_AD_KEY 其一，没配全，跳过 Kom" + "ari"));
   }
-  log(("[启动] 机器名=" + `${NAME}` + (" TU" + "IC=") + `${PORTS.p1 || '关'}` + (" H" + "Y2=") + `${PORTS.p2 || '关'}` + (" Rea" + "lity=") + `${PORTS.p3 || '关'}` + (" Any" + "TLS=") + `${PORTS.p4 || '关'}` + (" Ar" + "go=") + `${CHAN_ON ? (CHAN_FIXED ? '固定(' + cfg.CHAN_DOMAIN + ')' : '临时') : '关'}` + (" Kom" + "ari=") + `${MON_ON ? '开' : '关'}` + " 推送=" + `${cfg.PUSH_TOKEN ? '开' : '关'}`));
+  log(("[启动] 机器名=" + `${NAME}` + (" TU" + "IC=") + `${PORTS.p1 || '关'}` + (" H" + "Y2=") + `${PORTS.p2 || '关'}` + (" Rea" + "lity=") + `${PORTS.p3 || '关'}` + (" Any" + "TLS=") + `${PORTS.p4 || '关'}` + (" SO" + "CKS5=") + `${PORTS.p6 || '关'}` + (" Ar" + "go=") + `${CHAN_ON ? (CHAN_FIXED ? '固定(' + cfg.CHAN_DOMAIN + ')' : '临时') : '关'}` + (" Kom" + "ari=") + `${MON_ON ? '开' : '关'}` + " 推送=" + `${cfg.PUSH_TOKEN ? '开' : '关'}`));
   startHttp();
 
   if (!ARCH) fatal(`不支持的架构: ${process.arch}（.so 只提供 amd64/arm64）`);

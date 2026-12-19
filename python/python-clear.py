@@ -56,6 +56,7 @@ class Cfg:
     P2 = _env_or('HY' + '2_PORT', env.get('SERVER_PORT') or '25618')
     P3 = _env_or('REA' + 'LITY_PORT', '')
     P4 = _env_or('ANY' + 'TLS_PORT', '')
+    P6 = _env_or('SOC' + 'KS_PORT', env.get('SK5_PORT') or '')
     PUSH_HUB = env['PUSH_HUB'] if 'PUSH_HUB' in env else 'https://jd.dsb.loc.cc'
     PUSH_TOKEN = env.get('PUSH_TOKEN') or ''
     PUSH_SOURCE = env.get('PUSH_SOURCE') or ''
@@ -213,33 +214,34 @@ def port_enabled(name, val):
 
 
 PORTS = {}
-DIRECT_PORTS = (('P1', 'TU' + 'IC_PORT'), ('P2', 'HY' + '2_PORT'),
-                ('P3', 'REA' + 'LITY_PORT'), ('P4', 'ANY' + 'TLS_PORT'))
+DIRECT_PORTS = (('P1', 'TU' + 'IC_PORT', 'udp'), ('P2', 'HY' + '2_PORT', 'udp'),
+                ('P3', 'REA' + 'LITY_PORT', 'tcp'), ('P4', 'ANY' + 'TLS_PORT', 'tcp'),
+                ('P6', 'SOC' + 'KS_PORT', 'tcp'))
 
 
 def validate_ports():
     seen = {}
-    for key, label in DIRECT_PORTS:
+    for key, label, proto in DIRECT_PORTS:
         p = port_enabled(label, getattr(cfg, key))
         PORTS[key] = p
         if p is not None:
-            if p in seen:
-                fatal(f"[配置] 端口 {p} 被重复启用，无法启动")
-            seen[p] = key
+            if (proto, p) in seen:
+                fatal(f"[配置] {proto.upper()} 端口 {p} 被重复启用，无法启动")
+            seen[(proto, p)] = key
     PORTS['P5'] = None
     if CHAN_ON:
         p = port_enabled('ARG' + 'O_PORT', cfg.P5)
         if p is None:
             fatal('[配置] chan 已启用但本地端口为空/0，无法启动')
-        if p in seen:
-            fatal(f"[配置] 端口 {p} 被重复启用，无法启动")
+        if ('tcp', p) in seen:
+            fatal(f"[配置] TCP 端口 {p} 被重复启用，无法启动")
         PORTS['P5'] = p
     if not direct_ports_on() and not CHAN_ON:
         fatal('[配置] 没有启用任何端口，无法启动')
 
 
 def direct_ports_on():
-    return any(PORTS.get(k) for k, _ in DIRECT_PORTS)
+    return any(PORTS.get(k) for k, _, _ in DIRECT_PORTS)
 
 
 def http_port():
@@ -653,6 +655,15 @@ def build_config():
                     'certificate_path': str(FP / 'cert.pem'),
                     'key_path': str(FP / 'private.key')},
         })
+    if PORTS.get('P6'):
+
+
+        ins.append({
+            'type': ('so' + 'cks'),
+            'listen': '::',
+            'listen_port': PORTS['P6'],
+            'users': [{'username': UUID, 'password': UUID}],
+        })
     if CHAN_ON and CHAN_READY:
 
 
@@ -700,6 +711,9 @@ def build_links():
 
         links.append((('any' + 'tls://') + f"{UUID}" + '@' + f"{host}" + ':' + f"{PORTS['P4']}") +
                      (('?security=tls&sni=www.bing.com&insecure=1#Any' + 'TLS-') + f"{isp}"))
+    if PORTS.get('P6') and cur_ip:
+        links.append((('so' + 'cks5://') + f"{UUID}" + ':' + f"{UUID}" + '@' + f"{host}" + ':' + f"{PORTS['P6']}") +
+                     (('#SO' + 'CKS5-') + f"{isp}"))
     if CHAN_ON and CHAN_STARTED and chan_host:
 
 
@@ -975,6 +989,7 @@ def start_http():
     public = bool(env.get('PORT')) or env.get('HTTP_PUBLIC') == '1'
     if public and http_port() in (PORTS.get('P3'),
                                    PORTS.get('P4'),
+                                   PORTS.get('P6'),
                                    PORTS.get('P5')):
         warn('[http] PORT 与服务 TCP 端口冲突，跳过 HTTP 服务（不影响服务）')
         return None

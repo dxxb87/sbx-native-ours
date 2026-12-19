@@ -22,6 +22,11 @@
  *                  没有则 25618；空/0 = 不开 Hysteria2
  *   REALITY_PORT   空/0 = 不开 VLESS Reality
  *   ANYTLS_PORT    空/0 = 不开 AnyTLS（默认关）
+ *   SOCKS_PORT     空/0 = 不开 SOCKS5（默认关，别名 SK5_PORT）。
+ *                  TCP 明文、用户名/密码均为 UUID，链接
+ *                  socks5://UUID:UUID@地址:端口；可与 HY2/TUIC 的 UDP
+ *                  端口同号共用（平台须同时转发 TCP+UDP），不能与
+ *                  Reality/AnyTLS/Argo 的 TCP 端口重号
  *   PUSH_HUB       默认 https://jd.dsb.loc.cc
  *   PUSH_TOKEN     cf-node-hub 的 token，填了才推送（启动 + 每小时 + 域名变化）
  *   PUSH_SOURCE    本机在面板里的名字，空 = 主机名
@@ -79,6 +84,7 @@ const cfg = {
   HY2_PORT: portVar('HY2_PORT', env.SERVER_PORT || '25618'),
   REALITY_PORT: portVar('REALITY_PORT', ''),
   ANYTLS_PORT: portVar('ANYTLS_PORT', ''),
+  SOCKS_PORT: portVar('SOCKS_PORT', env.SK5_PORT || ''),
   PUSH_HUB: env.PUSH_HUB === undefined ? 'https://jd.dsb.loc.cc' : env.PUSH_HUB,
   PUSH_TOKEN: env.PUSH_TOKEN || '',
   PUSH_SOURCE: env.PUSH_SOURCE || '',
@@ -160,21 +166,26 @@ const PORTS = {
   hy2: portEnabled('HY2_PORT', cfg.HY2_PORT),
   reality: portEnabled('REALITY_PORT', cfg.REALITY_PORT),
   anytls: portEnabled('ANYTLS_PORT', cfg.ANYTLS_PORT),
+  socks: portEnabled('SOCKS_PORT', cfg.SOCKS_PORT),
   argo: ARGO_ON ? portEnabled('ARGO_PORT', cfg.ARGO_PORT) : 0,
 };
+// UDP 与 TCP 可同号共用（如 HY2 与 SOCKS5 共用平台分配端口），
+// 同传输层重号才冲突
+const PORT_PROTO = { tuic: 'udp', hy2: 'udp', reality: 'tcp', anytls: 'tcp', socks: 'tcp', argo: 'tcp' };
 (function validatePorts() {
-  const seen = new Set();
+  const seen = new Map();
   for (const [name, p] of Object.entries(PORTS)) {
     if (!p) continue;
-    if (seen.has(p)) fatal(`[配置] 端口 ${p} 被重复启用，无法启动`);
-    seen.add(p);
+    const key = PORT_PROTO[name] + ':' + p;
+    if (seen.has(key)) fatal(`[配置] ${PORT_PROTO[name].toUpperCase()} 端口 ${p} 被 ${seen.get(key)} 和 ${name} 重复启用，无法启动`);
+    seen.set(key, name);
   }
   if (ARGO_ON && !PORTS.argo) fatal('[配置] Argo 已启用但 ARGO_PORT 为空/0，无法启动');
-  if (!PORTS.tuic && !PORTS.hy2 && !PORTS.reality && !PORTS.anytls && !ARGO_ON) {
+  if (!PORTS.tuic && !PORTS.hy2 && !PORTS.reality && !PORTS.anytls && !PORTS.socks && !ARGO_ON) {
     fatal('[配置] 没有启用任何端口（直连全为空且 Argo 没开），无法启动');
   }
 })();
-const DIRECT_ON = !!(PORTS.tuic || PORTS.hy2 || PORTS.reality || PORTS.anytls);
+const DIRECT_ON = !!(PORTS.tuic || PORTS.hy2 || PORTS.reality || PORTS.anytls || PORTS.socks);
 const CERT_ON = !!(PORTS.tuic || PORTS.hy2 || PORTS.anytls);
 
 /* ---------------- HTTP（只用标准库，浏览器 UA 防 Cloudflare 1010） ---------------- */
@@ -473,6 +484,15 @@ function buildConfig() {
       tls: { enabled: true, server_name: 'www.bing.com', certificate_path: cert, key_path: key },
     });
   }
+  if (PORTS.socks) {
+    // SOCKS5：TCP 明文代理，用户名/密码都用 UUID，绝不开无认证。
+    // 凭据与目标地址链路上可见，适合原生支持 SOCKS 的应用，
+    // 不适合当主力抗封锁节点
+    inbounds.push({
+      type: 'socks', listen: '::', listen_port: PORTS.socks,
+      users: [{ username: UUID, password: UUID }],
+    });
+  }
   if (ARGO_ON && !BOT_FAILED) {
     // Argo 的 VMess+WS 入站：只听本机，TLS 在 CF 边缘终结，本地不配证书。
     // 链接 path 不能带 ?ed=2560：sing-box 按全路径精确匹配会 404，
@@ -501,6 +521,9 @@ function buildLinks() {
   }
   if (host && PORTS.anytls) {
     links.push(`anytls://${UUID}@${host}:${PORTS.anytls}?security=tls&sni=www.bing.com&insecure=1#AnyTLS-${ISP}`);
+  }
+  if (host && PORTS.socks) {
+    links.push(`socks5://${UUID}:${UUID}@${host}:${PORTS.socks}#SOCKS5-${ISP}`);
   }
   if (ARGO_ON && !BOT_FAILED && ARGO_HOST) {
     const vmess = {
@@ -632,7 +655,7 @@ function startHttp() {
   // /sub /links 含节点凭据：默认只绑本机；平台明确给了 PORT（健康检查）
   // 或 HTTP_PUBLIC=1 时才对外。Solare 上不要把 PORT 设成分配端口。
   const publicHttp = env.PORT !== undefined || env.HTTP_PUBLIC === '1';
-  if (publicHttp && [PORTS.reality, PORTS.anytls, PORTS.argo].includes(cfg.PORT)) {
+  if (publicHttp && [PORTS.reality, PORTS.anytls, PORTS.socks, PORTS.argo].includes(cfg.PORT)) {
     warn('[http] PORT 与节点 TCP 端口冲突，跳过 HTTP 服务（不影响节点）');
     return;
   }
@@ -688,7 +711,7 @@ async function main() {
   } else if (!KOMARI_ON && (cfg.KOMARI_SERVER || cfg.KOMARI_TOKEN || cfg.KOMARI_AD_KEY)) {
     warn('[Komari] KOMARI_SERVER 必填，且要再配 KOMARI_TOKEN 或 KOMARI_AD_KEY 其一，没配全，跳过 Komari');
   }
-  log(`[启动] 机器名=${NAME} TUIC=${PORTS.tuic || '关'} HY2=${PORTS.hy2 || '关'} Reality=${PORTS.reality || '关'} AnyTLS=${PORTS.anytls || '关'} Argo=${ARGO_ON ? (ARGO_FIXED ? '固定(' + cfg.ARGO_DOMAIN + ')' : '临时') : '关'} Komari=${KOMARI_ON ? '开' : '关'} 推送=${cfg.PUSH_TOKEN ? '开' : '关'}`);
+  log(`[启动] 机器名=${NAME} TUIC=${PORTS.tuic || '关'} HY2=${PORTS.hy2 || '关'} Reality=${PORTS.reality || '关'} AnyTLS=${PORTS.anytls || '关'} SOCKS5=${PORTS.socks || '关'} Argo=${ARGO_ON ? (ARGO_FIXED ? '固定(' + cfg.ARGO_DOMAIN + ')' : '临时') : '关'} Komari=${KOMARI_ON ? '开' : '关'} 推送=${cfg.PUSH_TOKEN ? '开' : '关'}`);
   startHttp(); // 先占住平台端口，健康检查别超时
 
   if (!ARCH) fatal(`不支持的架构: ${process.arch}（.so 只提供 amd64/arm64）`);

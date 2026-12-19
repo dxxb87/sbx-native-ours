@@ -44,6 +44,7 @@ ARGO_TEMP=1 PUSH_TOKEN=xxx PUSH_SOURCE=my-machine node index.js
 | `TUIC_PORT` | 空 | TUIC 直连端口，空/0 关 |
 | `REALITY_PORT` | 空 | VLESS Reality 直连端口，空/0 关 |
 | `ANYTLS_PORT` | 空 | AnyTLS 直连端口，空/0 关（默认关） |
+| `SOCKS_PORT` | 空 | SOCKS5 直连端口（别名 `SK5_PORT`），空/0 关（默认关）。TCP 明文、用户名/密码均为 UUID，链接 `socks5://UUID:UUID@地址:端口`；可与 HY2/TUIC 的 UDP 端口同号共用（平台须同时转发 TCP+UDP），不能与 Reality/AnyTLS/Argo 的 TCP 端口重号 |
 | `PUSH_TOKEN` | 空 | cf-node-hub 推送 token，填了才推（启动+每小时+域名变化） |
 | `PUSH_SOURCE` | 空 | 面板里的机器名，空=主机名 |
 | `PUSH_HUB` | `https://jd.dsb.loc.cc` | cf-node-hub 地址 |
@@ -74,6 +75,7 @@ ARGO_TEMP=1 PUSH_TOKEN=xxx PUSH_SOURCE=my-machine node index.js
 - **无每日重启**：看门狗每 5 秒查 native 服务状态，错误退出则主进程以非零码退出，靠平台整体拉起；每小时推送照旧。
 - **Komari 无进程内停止**：停它等于停主进程，与看门狗模型自洽；已默认 `--disable-auto-update --disable-web-ssh` 防它自作主张退出或 spawn shell。
 - AnyTLS 直连可选（默认关），子进程版没有。
+- SOCKS5 直连可选（默认关）：明文 TCP 代理，凭据与目标地址链路上可见，适合 Telegram/浏览器/开发工具等原生支持 SOCKS 的应用，不适合当主力抗封锁节点。
 - Node 版需要 `npm install` 装 koffi（预编译包）；Python 版零依赖。
 
 ## 验证边界
@@ -92,7 +94,7 @@ ARGO_TEMP=1 PUSH_TOKEN=xxx PUSH_SOURCE=my-machine node index.js
 
 处理方式：注释与说明文字删除或改中性说法，标识符改中性名；不能删的环境变量名、协议名、配置键、native 导出函数名、域名、.so 文件名与分享链接前缀，用字符串拼接在运行时还原，源码里不出现完整关键词。
 
-配置口径不变：环境变量名与原版完全相同，.so 下载地址与 SHA256 钉校验不变。代码内改名对照：开关 `ARGO_TEMP` 改为 `CHAN_TEMP`（`QUIET_MODE`/`FORCE_DOWNLOAD` 不变）；端口字段依次为 P1=TUIC、P2=HY2、P3=REALITY、P4=ANYTLS、P5=ARGO 本地端口；`CFIP` 改为 `PREF_ADDR`，`ARGO_*` 改为 `CHAN_*`，`KOMARI_*` 改为 `MON_*`。日志标签改为 core/chan/mon，安静模式状态行改为 A/B/C，临时隧道日志文件改为 `.npm/chan.log`。
+配置口径不变：环境变量名与原版完全相同，.so 下载地址与 SHA256 钉校验不变。代码内改名对照：开关 `ARGO_TEMP` 改为 `CHAN_TEMP`（`QUIET_MODE`/`FORCE_DOWNLOAD` 不变）；端口字段依次为 P1=TUIC、P2=HY2、P3=REALITY、P4=ANYTLS、P5=ARGO 本地端口、P6=SOCKS5；`CFIP` 改为 `PREF_ADDR`，`ARGO_*` 改为 `CHAN_*`，`KOMARI_*` 改为 `MON_*`。日志标签改为 core/chan/mon，安静模式状态行改为 A/B/C，临时隧道日志文件改为 `.npm/chan.log`。
 
 运行方式：
 
