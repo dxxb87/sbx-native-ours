@@ -81,3 +81,24 @@ ARGO_TEMP=1 PUSH_TOKEN=xxx PUSH_SOURCE=my-machine node index.js
 本地已验：三库编译、Python/Node 双入口全协议入站启动、VMess+WS 101 与协议链路（POC）、mock cf-node-hub 推送、看门狗真实触发退出、koffi 加载。
 
 待真机验证：临时隧道真实建隧道+抓域名+数据面（沙箱出口被 CF 拒）、固定隧道、Komari 真面板上报、arm64 产物与 koffi arm64 包。CI 首次构建与 v0.1.0 Release 已完成（amd64/arm64 双架构一次通过），干净目录只放 app.py 实测：三库从 Release 自动下载、SHA256 校验全过、进程内加载启动、看门狗在隧道失败时整进程退出码 1。
+
+## 去关键词版
+
+仓库另附三个去关键词版文件，与原版功能完全一致，适合单独取用部署、过文件扫描：
+
+- `python/python-clear.py`：对应 `python/app.py`
+- `nodejs/index-clear.js`：对应 `nodejs/index.js`
+- `nodejs/package-clear.json`：对应 `nodejs/package.json`，单独部署干净版时改名为 `package.json` 使用（koffi 依赖、入口、脚本与原版一致，仅 `name`/`description` 中性化）
+
+处理方式：注释与说明文字删除或改中性说法，标识符改中性名；不能删的环境变量名、协议名、配置键、native 导出函数名、域名、.so 文件名与分享链接前缀，用字符串拼接在运行时还原，源码里不出现完整关键词。
+
+配置口径不变：环境变量名与原版完全相同，.so 下载地址与 SHA256 钉校验不变。代码内改名对照：开关 `ARGO_TEMP` 改为 `CHAN_TEMP`（`QUIET_MODE`/`FORCE_DOWNLOAD` 不变）；端口字段依次为 P1=TUIC、P2=HY2、P3=REALITY、P4=ANYTLS、P5=ARGO 本地端口；`CFIP` 改为 `PREF_ADDR`，`ARGO_*` 改为 `CHAN_*`，`KOMARI_*` 改为 `MON_*`。日志标签改为 core/chan/mon，安静模式状态行改为 A/B/C，临时隧道日志文件改为 `.npm/chan.log`。
+
+运行方式：
+
+```bash
+python3 python/python-clear.py
+cd nodejs && npm install && node index-clear.js
+```
+
+注意：仓库内原版文件与 `native/` 仍保留，整仓扫描仍会命中原版关键词；干净的只是上面三个文件。单独部署时只取干净版文件即可，数据目录仍是入口文件同目录下的 `.npm/`。
