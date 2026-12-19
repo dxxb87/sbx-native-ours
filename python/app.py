@@ -87,6 +87,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid as uuid_lib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -117,10 +118,12 @@ def _clean_name(s):
 
 class Cfg:
     TUIC_PORT = _env_or("TUIC_PORT", "")
-    HY2_PORT = _env_or("HY2_PORT", "25618")
+    # Pterodactyl/Solare 注入 SERVER_PORT（分配的主端口）；没手动设 HY2_PORT
+    # 时优先用它，否则默认端口没被平台转发，链接推上去也连不上
+    HY2_PORT = _env_or("HY2_PORT", env.get("SERVER_PORT") or "25618")
     REALITY_PORT = _env_or("REALITY_PORT", "")
     ANYTLS_PORT = _env_or("ANYTLS_PORT", "")
-    PUSH_HUB = env.get("PUSH_HUB") or "https://jd.dsb.loc.cc"
+    PUSH_HUB = env["PUSH_HUB"] if "PUSH_HUB" in env else "https://jd.dsb.loc.cc"
     PUSH_TOKEN = env.get("PUSH_TOKEN") or ""
     PUSH_SOURCE = env.get("PUSH_SOURCE") or ""  # 本机在面板里的名字，空 = 主机名清理
     KOMARI_SERVER = env.get("KOMARI_SERVER") or ""
@@ -207,6 +210,9 @@ BOT_READY = False     # bot.so 已拿到并加载（决定 VMess 入站进不进
 BOT_STARTED = False
 KOMARI_READY = False
 KOMARI_STARTED = False
+STARTED_AT = time.monotonic()
+_LIB_PATHS = {}  # name -> 已获取并校验通过的 .so 路径
+_VERIFIED = set()  # (path, size, mtime_ns) 已校验，避免重复算 SHA256
 
 
 def ts():
@@ -234,8 +240,20 @@ def err(*args):
     print("\x1b[1;31m", *args, "\x1b[0m", file=sys.stderr, flush=True)
 
 
+def _platform_restart_delay():
+    # Pterodactyl 在进程启动 60 秒内崩溃会放弃自动重启。瞬时故障（网络/下载）
+    # 若立刻退出，服务器就一直停着；等满 65 秒再退，平台才会正常拉起。
+    if "SERVER_PORT" not in env:
+        return
+    remain = 65 - (time.monotonic() - STARTED_AT)
+    if remain > 0:
+        notice(f"[平台] 等待 {remain:.0f} 秒再退出，避免面板因崩溃过快放弃自动重启")
+        time.sleep(remain)
+
+
 def fatal(*args):
     err(*args)
+    _platform_restart_delay()
     sys.exit(1)
 
 
@@ -361,10 +379,19 @@ def _verify_lib(path, filename):
         notice(f"[校验] {filename} 的 SHA256 还是占位/未填，跳过校验"
                f"（完整版编完/首次 Release 后填进 LIB_SHA256）")
         return True
+    try:
+        st = Path(path).stat()
+        key = (str(path), st.st_size, st.st_mtime_ns)
+    except OSError:
+        key = None
+    if key is not None and key in _VERIFIED:
+        return True
     got = _sha256_file(path)
     if got != want:
         err(f"[校验] {filename} SHA256 不符：期望 {want}，实际 {got}，拒绝使用")
         return False
+    if key is not None:
+        _VERIFIED.add(key)
     log(f"[校验] {filename} SHA256 通过")
     return True
 
@@ -379,6 +406,14 @@ def _local_lib_dirs():
 
 
 def acquire_lib(name):
+    if name in _LIB_PATHS:
+        return _LIB_PATHS[name]
+    path = _acquire_lib(name)
+    _LIB_PATHS[name] = path
+    return path
+
+
+def _acquire_lib(name):
     """拿到 name（sbx/bot/komari）的 .so 路径。失败抛 RuntimeError，
     调用方决定致命（sbx）还是跳过该组件（bot/komari，同子进程版口径）。"""
     arch = _lib_arch()
@@ -414,23 +449,32 @@ def acquire_lib(name):
     url = cfg.LIB_BASE_URL.rstrip("/") + "/" + filename
     tmp = cache_dir / f".{filename}.tmp-{os.getpid()}"
     log(f"[下载] {url}")
-    try:
-        with _open(url, timeout=300, headers={"User-Agent": PUSH_UA}) as res:
-            if getattr(res, "status", 200) != 200:
-                raise RuntimeError(f"HTTP {res.status} {url}")
-            with open(tmp, "wb") as out:
-                shutil.copyfileobj(res, out, 1024 * 256)
-        if not tmp.is_file() or tmp.stat().st_size == 0:
-            raise RuntimeError(f"下载失败或文件为空: {url}")
-        if not _verify_lib(tmp, filename):
-            raise RuntimeError(f"{filename} 下载后 SHA256 校验不符，已丢弃")
-        os.replace(tmp, cache)
-        os.chmod(cache, 0o755)
-    finally:
+    last_err = None
+    for attempt in range(1, 4):
         try:
-            tmp.unlink()
-        except OSError:
-            pass
+            with _open(url, timeout=300, headers={"User-Agent": PUSH_UA}) as res:
+                if getattr(res, "status", 200) != 200:
+                    raise RuntimeError(f"HTTP {res.status} {url}")
+                with open(tmp, "wb") as out:
+                    shutil.copyfileobj(res, out, 1024 * 256)
+            if not tmp.is_file() or tmp.stat().st_size == 0:
+                raise RuntimeError(f"下载失败或文件为空: {url}")
+            if not _verify_lib(tmp, filename):
+                raise RuntimeError(f"{filename} 下载后 SHA256 校验不符，已丢弃")
+            os.replace(tmp, cache)
+            os.chmod(cache, 0o755)
+            break
+        except Exception as e:
+            last_err = e
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            if attempt < 3:
+                notice(f"[下载] {filename} 第 {attempt} 次失败（{e}），{attempt * 3} 秒后重试")
+                time.sleep(attempt * 3)
+    else:
+        raise RuntimeError(f"{filename} 下载失败（已重试 3 次）: {last_err}")
     log(f"[下载] {filename} 完成（{cache.stat().st_size // 1024 // 1024} MB）")
     return cache
 
@@ -451,6 +495,24 @@ _LIB_EXPORTS = {
             ("CloudflaredStatus", [])),
     "komari": (("StartKomari", [ctypes.c_char_p]), ("KomariStatus", [])),
 }
+
+
+def prefetch_libs(names):
+    """三个 .so 并行下载/校验，首次启动不用串行等；错误留给各自降级逻辑。"""
+    errors = {}
+
+    def _one(n):
+        try:
+            acquire_lib(n)
+        except Exception as e:
+            errors[n] = e
+
+    threads = [threading.Thread(target=_one, args=(n,), daemon=True) for n in names]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return errors
 
 
 def load_lib(name):
@@ -498,6 +560,11 @@ def load_uuid():
     try:
         UUID = f.read_text(encoding="utf-8").strip()
     except OSError:
+        UUID = ""
+    try:
+        UUID = str(uuid_lib.UUID(UUID)) if UUID else ""
+    except (ValueError, AttributeError):
+        warn("[UUID] uuid.txt 内容无效，重新生成")
         UUID = ""
     if UUID:
         warn(f"[UUID] 复用固定 UUID: {UUID}")
@@ -586,6 +653,25 @@ def get_public_ip():
     return ""
 
 
+def fetch_ip_isp():
+    """IP 与 ISP 并行取，启动/每小时巡检少等一轮超时。"""
+    out = {}
+
+    def _ip():
+        out["ip"] = get_public_ip()
+
+    def _isp():
+        out["isp"] = fetch_isp()
+
+    threads = [threading.Thread(target=_ip, daemon=True),
+               threading.Thread(target=_isp, daemon=True)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=20)
+    return out.get("ip", ""), out.get("isp", "0.0")
+
+
 def fetch_isp():
     try:
         j = json.loads(fetch_text("https://speed.cloudflare.com/meta", 3))
@@ -667,8 +753,10 @@ def build_config():
 
 def write_config():
     p = FP / "config.json"
-    p.write_text(json.dumps(build_config(), indent=2), encoding="utf-8")
-    _chmod600(p)
+    tmp = FP / f".config.json.tmp-{os.getpid()}"
+    tmp.write_text(json.dumps(build_config(), indent=2), encoding="utf-8")
+    _chmod600(tmp)
+    os.replace(tmp, p)
     return p
 
 
@@ -720,12 +808,12 @@ def build_links():
 
 
 def refresh_links():
-    """重拼链接进内存；日志模式同时落盘 list.txt/sub.txt（安静模式不生成）。"""
+    """重拼链接进内存并落盘 list.txt/sub.txt（0600，安静模式也生成）。"""
     global LINKS
     with _state_lock:
         LINKS = build_links()
         links = list(LINKS)
-    if not cfg.QUIET_MODE and links:
+    if links:
         text = "".join(l + "\n" for l in links)
         (FP / "list.txt").write_text(text, encoding="utf-8")
         _chmod600(FP / "list.txt")
@@ -738,10 +826,13 @@ def refresh_links():
 # ---------------- 推送到 cf-node-hub（全量快照）----------------
 def push_links(why=""):
     global LAST_PUSH_AT
-    if not PUSH_ON:
+    if not PUSH_ON or not cfg.PUSH_HUB:
         return
     with _state_lock:
         links = list(LINKS)
+    if not links:
+        warn("[推送] 暂无链接，跳过推送（避免覆盖 hub 上上一份可用链接）")
+        return
     last = ""
     for i in range(1, 4):
         try:
@@ -769,14 +860,18 @@ ARGO_HOST_RE = r"https://((?!api\.)[a-z0-9]+(?:-[a-z0-9]+)+\.trycloudflare\.com)
 
 
 def start_cloudflared():
-    global BOT_STARTED
+    global BOT_STARTED, ARGO_FAILED
     if ARGO_MODE == "fixed":
         args = ["tunnel", "--edge-ip-version", "auto", "--no-autoupdate",
                 "--protocol", "http2", "run", "--token", cfg.ARGO_AUTH]
         # 注意：args 里有 token，绝不把 args 打进日志，只打域名
         rc = _call_json("StartCloudflared", {"args": args})
         if rc != 0:
-            fatal(f"[Argo] StartCloudflared 返回 {rc}，固定隧道启动失败，退出靠平台拉起")
+            err(f"[Argo] StartCloudflared 返回 {rc}，固定隧道启动失败，跳过 Argo（不影响直连节点）")
+            ARGO_FAILED = True
+            if not direct_ports_on():
+                fatal("[Argo] 隧道启动失败且没有直连端口，没有可用入口，无法启动")
+            return
         BOT_STARTED = True
         log(f"[Argo] 固定隧道已启动，域名: {cfg.ARGO_DOMAIN}")
         return
@@ -791,7 +886,11 @@ def start_cloudflared():
             "--url", f"http://localhost:{PORTS['ARGO_PORT']}"]
     rc = _call_json("StartCloudflared", {"args": args})
     if rc != 0:
-        fatal(f"[Argo] StartCloudflared 返回 {rc}，临时隧道启动失败，退出靠平台拉起")
+        err(f"[Argo] StartCloudflared 返回 {rc}，临时隧道启动失败，跳过 Argo（不影响直连节点）")
+        ARGO_FAILED = True
+        if not direct_ports_on():
+            fatal("[Argo] 隧道启动失败且没有直连端口，没有可用入口，无法启动")
+        return
     BOT_STARTED = True
     log("[Argo] 临时隧道已启动，等域名（轮询 .npm/argo.log）")
     threading.Thread(target=_argo_log_loop, daemon=True).start()
@@ -816,36 +915,82 @@ def _argo_log_loop():
             if changed:
                 ARGO_HOST = host
         if changed:
-            log(f"[Argo] 临时隧道域名: {host}")
+            notice(f"[Argo] 临时隧道域名: {host}")
             refresh_links()
             threading.Thread(target=push_links, args=("临时域名就绪",),
                              daemon=True).start()
 
 
 # ---------------- Komari 探针（komari.so，无 Stop）----------------
+def _komari_token():
+    """自动发现改由主进程完成：注册一次，token 存 .npm/auto-discovery.json
+    并长期复用；之后 agent 用 -t token 启动。
+    原因：agent 自己做自动发现时会把身份文件写到“可执行文件同目录”，它以
+    .so 嵌在 Python 主进程里时那是 python 二进制所在目录，Pterodactyl 等
+    容器里只读，agent 随即退出并带走整个主进程（面板判崩、重启循环）。
+    进程模型不变：三个原生库仍全部在主进程内运行。"""
+    if cfg.KOMARI_TOKEN:
+        return cfg.KOMARI_TOKEN
+    f = FP / "auto-discovery.json"
+    try:
+        data = json.loads(f.read_text(encoding="utf-8"))
+        token = data.get("token") or (data.get("data") or {}).get("token") or ""
+        if token:
+            return token
+    except (OSError, ValueError, AttributeError):
+        pass
+    suffix = _clean_name(cfg.NAME + "-" + (
+        env.get("SERVER_UUID", "")[:8] or socket.gethostname())) or cfg.NAME
+    url = (cfg.KOMARI_SERVER.rstrip("/") + "/api/clients/register?name=" +
+           urllib.parse.quote(suffix))
+    last_err = None
+    for attempt in range(1, 4):
+        try:
+            resp = post_json(url, cfg.KOMARI_AD_KEY, {})
+            data = json.loads(resp)
+            inner = data.get("data") if isinstance(data, dict) else None
+            if not isinstance(inner, dict):
+                inner = data if isinstance(data, dict) else {}
+            token = inner.get("token") or ""
+            if not token:
+                raise RuntimeError(f"注册响应里没有 token: {resp[:120]}")
+            tmp = FP / f".auto-discovery.json.tmp-{os.getpid()}"
+            tmp.write_text(json.dumps(
+                {"uuid": inner.get("uuid", ""), "token": token}),
+                encoding="utf-8")
+            _chmod600(tmp)
+            os.replace(tmp, f)
+            notice("[Komari] 自动发现注册完成，身份已保存到 "
+                   ".npm/auto-discovery.json（重启复用，不再重复建节点）")
+            return token
+        except Exception as e:
+            last_err = e
+            if attempt < 3:
+                time.sleep(attempt * 3)
+    raise RuntimeError(f"自动发现注册失败（已重试 3 次）: {last_err}")
+
+
 def start_komari():
-    global KOMARI_STARTED
+    global KOMARI_STARTED, KOMARI_FAILED
+    try:
+        token = _komari_token()
+    except Exception as e:
+        # 监控注册失败不该带走节点：跳过 Komari，core/Argo 照常运行
+        err(f"[Komari] {e}；跳过 Komari，不影响节点运行")
+        KOMARI_FAILED = True
+        return
     args = ["-e", cfg.KOMARI_SERVER,
             "--disable-auto-update",  # 必须：自动更新会 os.Exit(42) 带走主进程
-            "--disable-web-ssh"]      # Web SSH 会 spawn shell 子进程，破单进程
-    if KOMARI_MODE == "auto":
-        # 自动发现身份文件 auto-discovery.json 按 cwd 落盘。主进程 chdir 到
-        # .npm 保身份：本脚本所有路径（config/证书/日志/.so 缓存）都是绝对
-        # 路径，chdir 不影响其他组件；且只 chdir 一次、不切回，之后 Go 库
-        # 的相对路径写入也都落 .npm。token 模式没有身份文件，不 chdir。
-        try:
-            os.chdir(FP)
-        except OSError as e:
-            warn(f"[Komari] chdir 到 .npm 失败（{e}），自动发现身份文件可能不持久")
-        args += ["--auto-discovery", cfg.KOMARI_AD_KEY]
-    else:
-        args += ["-t", cfg.KOMARI_TOKEN]
-    # args 里有 token/密钥，不打日志
+            "--disable-web-ssh",      # Web SSH 会 spawn shell 子进程，破单进程
+            "-t", token]              # 始终 token 模式，见 _komari_token
+    # args 里有 token，不打日志
     rc = _call_json("StartKomari", {"args": args})
     if rc != 0:
-        fatal(f"[Komari] StartKomari 返回 {rc}，启动失败，退出靠平台拉起")
+        err(f"[Komari] StartKomari 返回 {rc}，启动失败，跳过 Komari（不影响节点运行）")
+        KOMARI_FAILED = True
+        return
     KOMARI_STARTED = True
-    log(f"[Komari] 已启动（{'自动发现' if KOMARI_MODE == 'auto' else 'TOKEN'} 模式）")
+    log(f"[Komari] 已启动（{'TOKEN' if cfg.KOMARI_TOKEN else '自动发现转 TOKEN'} 模式）")
 
 
 # ---------------- 看门狗 ----------------
@@ -878,6 +1023,7 @@ def _watchdog_loop():
         bad = _watchdog_once()
         if bad:
             err(f"[看门狗] {bad} 错误退出（Status=2），主进程以码 1 退出，靠平台拉起")
+            _platform_restart_delay()
             os._exit(1)
 
 
@@ -888,11 +1034,20 @@ FAKE_PAGE_HTML = '<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n<meta charset="u
 # ---------------- HTTP 小服务（PaaS 健康检查 + 本地订阅）----------------
 def start_http():
     class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self):  # noqa: N802
+            self._handle(head_only=True)
+
         def do_GET(self):  # noqa: N802
+            self._handle(head_only=False)
+
+        def _handle(self, head_only=False):
             with _state_lock:
                 links = list(LINKS)
             path = self.path.split("?", 1)[0]
-            if path == "/sub":
+            if path in ("/healthz", "/ping"):
+                body = b"ok"
+                ctype = "text/plain; charset=utf-8"
+            elif path == "/sub":
                 body = base64.b64encode("\n".join(links).encode("utf-8"))
                 ctype = "text/plain; charset=utf-8"
             elif path == "/links":
@@ -904,19 +1059,30 @@ def start_http():
             self.send_response(200)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(body)
+            if not head_only:
+                self.wfile.write(body)
 
         def log_message(self, *args):
             pass
 
+    # /sub /links 含节点凭据：默认只绑本机；平台明确给了 PORT（健康检查）
+    # 或 HTTP_PUBLIC=1 时才对外。Solare 上不要把 PORT 设成分配端口。
+    public = bool(env.get("PORT")) or env.get("HTTP_PUBLIC") == "1"
+    if public and http_port() in (PORTS.get("REALITY_PORT"),
+                                   PORTS.get("ANYTLS_PORT"),
+                                   PORTS.get("ARGO_PORT")):
+        warn("[http] PORT 与节点 TCP 端口冲突，跳过 HTTP 服务（不影响节点）")
+        return None
+    host = "0.0.0.0" if public else "127.0.0.1"
     try:
-        srv = ThreadingHTTPServer(("0.0.0.0", http_port()), Handler)
+        srv = ThreadingHTTPServer((host, http_port()), Handler)
     except Exception as e:
         warn("[http] 监听失败:", e)
         return None
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    log(f"[http] 健康检查/订阅服务监听 :{http_port()}（/sub /links）")
+    log(f"[http] 健康检查/订阅服务监听 {host}:{http_port()}（/sub /links）")
     return srv
 
 
@@ -927,13 +1093,12 @@ def _hourly_loop():
         time.sleep(3600)
         if stopping:
             return
-        ip = get_public_ip()
+        ip, new_isp = fetch_ip_isp()
         if ip:
             with _state_lock:
                 changed = ip != CUR_IP
             if changed:
                 log(f"[IP] 公网 IP 已变化 -> {ip}，重新生成链接")
-                new_isp = fetch_isp()
                 with _state_lock:
                     CUR_IP = ip
                     ISP = new_isp
@@ -971,7 +1136,7 @@ def main():
 
     load_uuid()
 
-    ip = get_public_ip()
+    ip, isp = fetch_ip_isp()
     if not ip and direct_ports_on():
         # 直连端口开着却没 IP：链接全是死的，直接报错退出（同子进程版）
         fatal("[IP] 取不到公网 IP（IPv4、IPv6 都失败），请检查网络后再运行")
@@ -979,12 +1144,19 @@ def main():
         warn("[IP] 取不到公网 IP，Argo-only 继续运行（直连链接不生成）")
     else:
         log(f"[IP] 当前公网 {'IPv6' if ':' in ip else 'IPv4'}: {ip}")
-    isp = fetch_isp()
     with _state_lock:
         CUR_IP = ip
         ISP = isp
 
-    # --- sbx.so 是核心：拿不到/加载不了直接致命 ---
+    # --- 三个 .so 并行下载/校验；sbx 是核心，拿不到直接致命 ---
+    needed = ["sbx"]
+    if ARGO_ON:
+        needed.append("bot")
+    if KOMARI_ON:
+        needed.append("komari")
+    lib_errors = prefetch_libs(needed)
+    if "sbx" in lib_errors:
+        fatal(f"[sbx] {lib_errors['sbx']}，无法启动")
     try:
         load_lib("sbx")
     except Exception as e:
@@ -998,19 +1170,27 @@ def main():
 
     # --- bot.so / komari.so：拿不到跳过该组件，不拖死其他节点（同子进程版）---
     if ARGO_ON:
-        try:
-            load_lib("bot")
-            BOT_READY = True
-        except Exception as e:
-            err(f"[Argo] bot.so 获取/加载失败，跳过 Argo（不影响其他节点）: {e}")
+        if "bot" in lib_errors:
+            err(f"[Argo] bot.so 获取失败，跳过 Argo（不影响其他节点）: {lib_errors['bot']}")
             ARGO_FAILED = True
+        else:
+            try:
+                load_lib("bot")
+                BOT_READY = True
+            except Exception as e:
+                err(f"[Argo] bot.so 加载失败，跳过 Argo（不影响其他节点）: {e}")
+                ARGO_FAILED = True
     if KOMARI_ON:
-        try:
-            load_lib("komari")
-            KOMARI_READY = True
-        except Exception as e:
-            err(f"[Komari] komari.so 获取/加载失败，跳过 Komari（不影响代理）: {e}")
+        if "komari" in lib_errors:
+            err(f"[Komari] komari.so 获取失败，跳过 Komari（不影响代理）: {lib_errors['komari']}")
             KOMARI_FAILED = True
+        else:
+            try:
+                load_lib("komari")
+                KOMARI_READY = True
+            except Exception as e:
+                err(f"[Komari] komari.so 加载失败，跳过 Komari（不影响代理）: {e}")
+                KOMARI_FAILED = True
 
     # --- 生成配置并启动 sing-box（Start 返回非零直接致命）---
     config = build_config()
@@ -1080,4 +1260,5 @@ if __name__ == "__main__":
         raise
     except Exception as e:
         print("[致命错误]", e, file=sys.stderr, flush=True)
+        _platform_restart_delay()
         sys.exit(1)

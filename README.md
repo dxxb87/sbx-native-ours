@@ -40,7 +40,7 @@ ARGO_TEMP=1 PUSH_TOKEN=xxx PUSH_SOURCE=my-machine node index.js
 | `ARGO_AUTH` + `ARGO_DOMAIN` | 空 | 都填=固定隧道，优先于临时 |
 | `ARGO_PORT` | `8001` | Argo 本地 VMess+WS 入站端口，只听 127.0.0.1 |
 | `CFIP` | `cookiebot.com` | Argo 链接优选地址，只套地址、sni/host 保持隧道域名；显式填空禁用 |
-| `HY2_PORT` | `25618` | Hysteria2 直连端口，空/0 关 |
+| `HY2_PORT` | `SERVER_PORT` 或 `25618` | Hysteria2 直连端口，空/0 关。Pterodactyl/Solare 注入 `SERVER_PORT` 时默认用分配端口 |
 | `TUIC_PORT` | 空 | TUIC 直连端口，空/0 关 |
 | `REALITY_PORT` | 空 | VLESS Reality 直连端口，空/0 关 |
 | `ANYTLS_PORT` | 空 | AnyTLS 直连端口，空/0 关（默认关） |
@@ -48,9 +48,9 @@ ARGO_TEMP=1 PUSH_TOKEN=xxx PUSH_SOURCE=my-machine node index.js
 | `PUSH_SOURCE` | 空 | 面板里的机器名，空=主机名 |
 | `PUSH_HUB` | `https://jd.dsb.loc.cc` | cf-node-hub 地址 |
 | `KOMARI_SERVER` | 空 | Komari 面板地址；再配 token 或自动发现密钥其一才跑 |
-| `KOMARI_TOKEN` / `KOMARI_AD_KEY` | 空 | 二选一，都填 TOKEN 优先 |
+| `KOMARI_TOKEN` / `KOMARI_AD_KEY` | 空 | 二选一，都填 TOKEN 优先。只填 AD_KEY 时脚本先注册一次、token 存 `.npm/auto-discovery.json` 复用，再以 token 模式在主进程内启动（agent 自己写身份文件在只读容器里会带走主进程） |
 | `UUID` | 空 | 空=自动生成存 `.npm/uuid.txt` 持久化 |
-| `PORT` | `3000` | 本地订阅 HTTP 端口：`/` 伪装页面（兼健康检查）、`/sub`、`/links` |
+| `PORT` | `3000` | 本地订阅 HTTP 端口：`/` 伪装页面（兼健康检查）、`/sub`、`/links`。显式设了 `PORT`（或 `HTTP_PUBLIC=1`）才对外监听，否则只绑 127.0.0.1 |
 | `QUIET_MODE` | `1` | 1=安静模式一行状态，0=完整日志 |
 | `FORCE_DOWNLOAD` | `0` | 1=忽略 .so 缓存强制重下 |
 | `LIB_BASE_URL` | 本仓库 Release | .so 下载基址，可换自托管 |

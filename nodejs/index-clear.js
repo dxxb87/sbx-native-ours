@@ -26,10 +26,10 @@ const env = process.env;
 const portVar = (name, dflt) => (env[name] === undefined ? dflt : env[name].trim());
 const cfg = {
   P1: portVar('TU' + 'IC_PORT', ''),
-  P2: portVar('HY' + '2_PORT', '25618'),
+  P2: portVar('HY' + '2_PORT', env.SERVER_PORT || '25618'),
   P3: portVar('REA' + 'LITY_PORT', ''),
   P4: portVar('ANY' + 'TLS_PORT', ''),
-  PUSH_HUB: env.PUSH_HUB || 'https://jd.dsb.loc.cc',
+  PUSH_HUB: env.PUSH_HUB === undefined ? 'https://jd.dsb.loc.cc' : env.PUSH_HUB,
   PUSH_TOKEN: env.PUSH_TOKEN || '',
   PUSH_SOURCE: env.PUSH_SOURCE || '',
   MON_SERVER: env['KOM' + 'ARI_SERVER'] || '',
@@ -65,13 +65,16 @@ const LIB_SHA256 = {
 };
 
 let UUID = '';
-let KEYPAIR = null;         
+let KEYPAIR = null;
 let CUR_IP = '';
 let ISP = '0.0';
 let CHAN_HOST = CHAN_FIXED ? cfg.CHAN_DOMAIN : '';
 let LINKS = [];
-let LAST_PUSH = null;       
+let LAST_PUSH = null;
 let stopping = false;
+let CHAN_FAILED = false;
+let MON_FAILED = false;
+const STARTED_AT = Date.now();
 
 const native = { core: null, chan: null, mon: null };
 const compStatus = { A: 3, B: 3, C: 3 };
@@ -80,7 +83,19 @@ const warnedCleanStop = new Set();
 const ts = () => new Date().toISOString().slice(11, 19);
 const log = (...a) => { if (!cfg.QUIET_MODE) console.log(ts(), ...a); };
 const warn = (...a) => { if (!cfg.QUIET_MODE) console.log(ts(), '[!]', ...a); };
-const fatal = (...a) => { console.error(...a); process.exit(1); };
+const notice = (...a) => console.error('[!]', ...a);
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+function platformRestartDelay() {
+
+
+  if (env.SERVER_PORT === undefined) return;
+  const remain = 65000 - (Date.now() - STARTED_AT);
+  if (remain > 0) {
+    notice(`[平台] 等待 ${Math.ceil(remain / 1000)} 秒再退出，避免面板因崩溃过快放弃自动重启`);
+    sleepSync(remain);
+  }
+}
+const fatal = (...a) => { console.error(...a); platformRestartDelay(); process.exit(1); };
 
 
 function portEnabled(name, val) {
@@ -151,7 +166,7 @@ function postJson(url, token, obj) {
     const u = new URL(url);
     const lib = u.protocol === 'http:' ? http : https;
     const req = lib.request({
-      hostname: u.hostname, port: u.port || (u.protocol === 'http:' ? 80 : 443), path: u.pathname, method: 'POST',
+      hostname: u.hostname, port: u.port || (u.protocol === 'http:' ? 80 : 443), path: u.pathname + u.search, method: 'POST',
       headers: {
         'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(body), 'User-Agent': BROWSER_UA,
@@ -175,25 +190,38 @@ const ARCH = (() => {
     default: return null;
   }
 })();
-const sha256File = (p) => crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+const sha256File = (p) => new Promise((resolve, reject) => {
+  const h = crypto.createHash('sha256');
+  const rs = fs.createReadStream(p);
+  rs.on('data', (c) => h.update(c));
+  rs.on('end', () => resolve(h.digest('hex')));
+  rs.on('error', reject);
+});
 
 function expectedSha(name) {
   const v = (LIB_SHA256[ARCH] || {})[name] || '';
   return /^[0-9a-f]{64}$/i.test(v) ? v.toLowerCase() : '';
 }
+const libPathCache = {};
 async function acquireLib(name) {
+  if (libPathCache[name]) return libPathCache[name];
+  const p = await acquireLibUncached(name);
+  libPathCache[name] = p;
+  return p;
+}
+async function acquireLibUncached(name) {
   const base = { core: 's' + 'bx', chan: 'bot', mon: 'ko' + 'mari' }[name];
   const fileName = `${base}-linux-${ARCH}.so`;
   const want = expectedSha(name);
   if (!want) warn(`[native] ${fileName} 的 SHA256 还没填（占位/空），跳过校验`);
-  
+
   const localDirs = [];
   if (cfg.LIB_DIR) localDirs.push(path.resolve(__dirname, cfg.LIB_DIR));
   localDirs.push(path.join(__dirname, 'lib'));
   for (const dir of localDirs) {
     for (const cand of [path.join(dir, fileName), path.join(dir, `${base}.so`)]) {
       if (fs.existsSync(cand) && fs.statSync(cand).size > 0) {
-        if (want && sha256File(cand) !== want) {
+        if (want && (await sha256File(cand)) !== want) {
           warn(`[native] 本地 ${cand} 与写死的 SHA256 不一致，仍按本地预置使用（确认是你要的版本）`);
         }
         log(`[native] ${name} 用本地文件 ${cand}`);
@@ -201,31 +229,41 @@ async function acquireLib(name) {
       }
     }
   }
-  
+
   const cacheDir = path.join(FP, 'native');
   fs.mkdirSync(cacheDir, { recursive: true });
   const cached = path.join(cacheDir, fileName);
   if (!cfg.FORCE_DOWNLOAD && fs.existsSync(cached) && fs.statSync(cached).size > 0) {
-    if (!want || sha256File(cached) === want) {
+    if (!want || (await sha256File(cached)) === want) {
       log(`[native] ${name} 用缓存 ${cached}`);
       return cached;
     }
     warn(`[native] 缓存 ${fileName} SHA256 不一致，重新下载`);
   }
-  
+
   const url = `${cfg.LIB_BASE_URL.replace(/\/+$/, '')}/${fileName}`;
   const tmp = cached + '.tmp-' + crypto.randomBytes(3).toString('hex');
   log(`[下载] ${fileName} <- ${url}`);
-  try {
-    await download(url, tmp);
-    if (!fs.statSync(tmp).size) throw new Error('下载为空');
-    if (want && sha256File(tmp) !== want) throw new Error('SHA256 校验失败，拒绝使用');
-    fs.chmodSync(tmp, 0o755);
-    fs.renameSync(tmp, cached);
-  } catch (e) {
-    try { fs.unlinkSync(tmp); } catch {}
-    throw e;
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await download(url, tmp);
+      if (!fs.statSync(tmp).size) throw new Error('下载为空');
+      if (want && (await sha256File(tmp)) !== want) throw new Error('SHA256 校验失败，拒绝使用');
+      fs.chmodSync(tmp, 0o755);
+      fs.renameSync(tmp, cached);
+      lastErr = null;
+      break;
+    } catch (e) {
+      lastErr = e;
+      try { fs.unlinkSync(tmp); } catch {}
+      if (attempt < 3) {
+        notice(`[下载] ${fileName} 第 ${attempt} 次失败（${e.message}），${attempt * 3} 秒后重试`);
+        await new Promise((r) => setTimeout(r, attempt * 3000));
+      }
+    }
   }
+  if (lastErr) throw new Error(`${fileName} 下载失败（已重试 3 次）: ${lastErr.message}`);
   log(`[下载] ${fileName} 完成`);
   return cached;
 }
@@ -248,7 +286,7 @@ function bindLib(libPath, label, sigs) {
   try {
     lib = loadKoffi().load(libPath);
   } catch (e) {
-    fatal(`[native] 加载 ${label}（${libPath}）失败: ${e.message}` +
+    throw new Error(`加载 ${label}（${libPath}）失败: ${e.message}` +
       '（架构不对或文件损坏？确认 .so 与本机架构一致）');
   }
   const out = {};
@@ -256,7 +294,7 @@ function bindLib(libPath, label, sigs) {
     try {
       out[key] = lib.func(sig);
     } catch (e) {
-      fatal(`[native] ${label} 缺少导出 ${sig}（${e.message}）。` +
+      throw new Error(`${label} 缺少导出 ${sig}（${e.message}）。` +
         '这份 .so 不是完整版构建（POC 版就没有 Status/Generate 导出），请换完整版 .so。');
     }
   }
@@ -268,6 +306,10 @@ function loadUuid() {
   if (cfg.UUID) { UUID = cfg.UUID; return; }
   const f = path.join(FP, 'uuid.txt');
   try { UUID = fs.readFileSync(f, 'utf8').trim(); } catch {}
+  if (UUID && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(UUID)) {
+    warn('[UUID] uuid.txt 内容无效，重新生成');
+    UUID = '';
+  }
   if (!UUID) {
     UUID = crypto.randomUUID();
     fs.writeFileSync(f, UUID, { mode: 0o600 });
@@ -279,7 +321,7 @@ function ensureCert() {
   const key = path.join(FP, 'private.key');
   const ok = (p) => { try { return fs.statSync(p).size > 0; } catch { return false; } };
   if (ok(cert) && ok(key)) { try { fs.chmodSync(key, 0o600); } catch {} return; }
-  
+
   const rc = native.core.genTls(JSON.stringify({ certPath: cert, keyPath: key, serverName: 'bing.com' }));
   if ((rc !== 0 && rc !== 10) || !ok(cert) || !ok(key)) fatal(`[证书] GenerateTLSKeyPair 失败（rc=${rc}），无法启动`);
   try { fs.chmodSync(key, 0o600); } catch {}
@@ -312,11 +354,15 @@ async function getPublicIp() {
   for (const u of ['https://ipv4.ip.sb', 'https://api.ipify.org', 'https://ipv4.icanhazip.com']) {
     try { const ip = (await fetchText(u)).replace(/\s/g, ''); if (validIpv4(ip)) return ip; } catch {}
   }
-  
+
   for (const u of ['https://api6.ipify.org', 'https://ipv6.ip.sb', 'https://v6.ident.me']) {
     try { const ip = (await fetchText(u)).replace(/\s/g, ''); if (validIpv6(ip)) return ip; } catch {}
   }
   return '';
+}
+async function fetchIpIsp() {
+  const [ip] = await Promise.all([getPublicIp(), fetchIsp()]);
+  return ip;
 }
 async function fetchIsp() {
   try {
@@ -369,10 +415,10 @@ function buildConfig() {
       tls: { enabled: true, server_name: 'www.bing.com', certificate_path: cert, key_path: key },
     });
   }
-  if (CHAN_ON) {
-    
-    
-    
+  if (CHAN_ON && !CHAN_FAILED) {
+
+
+
     ins.push({
       type: ("vm" + "ess"), listen: '127.0.0.1', listen_port: PORTS.p5,
       users: [{ uuid: UUID, alterId: 0 }],
@@ -398,7 +444,7 @@ function buildLinks() {
   if (host && PORTS.p4) {
     links.push((("any" + "tls://") + `${UUID}` + "@" + `${host}` + ":" + `${PORTS.p4}` + ("?security=tls&sni=www.bing.com&insecure=1#Any" + "TLS-") + `${ISP}`));
   }
-  if (CHAN_ON && CHAN_HOST) {
+  if (CHAN_ON && !CHAN_FAILED && CHAN_HOST) {
     const item = {
       v: '2', ps: (("Ar" + "go-") + `${ISP}`), add: cfg.PREF_ADDR || CHAN_HOST, port: '443', id: UUID,
       aid: '0', scy: 'auto', net: 'ws', type: 'none', host: CHAN_HOST,
@@ -406,7 +452,7 @@ function buildLinks() {
     };
     links.push(("vm" + "ess://") + Buffer.from(JSON.stringify(item)).toString('base64'));
   }
-  if (!cfg.QUIET_MODE && links.length) {
+  if (links.length) {
     fs.writeFileSync(path.join(FP, 'list.txt'), links.join('\n') + '\n', { mode: 0o600 });
     fs.writeFileSync(path.join(FP, 'sub.txt'), Buffer.from(links.join('\n') + '\n').toString('base64'), { mode: 0o600 });
   }
@@ -415,7 +461,7 @@ function buildLinks() {
 
 
 async function pushLinks(why) {
-  if (!cfg.PUSH_TOKEN) return;
+  if (!cfg.PUSH_TOKEN || !cfg.PUSH_HUB) return;
   if (!LINKS.length) { warn(`[推送] 暂无链接可推（${why}）`); return; }
   for (let i = 1; i <= 3; i++) {
     try {
@@ -439,20 +485,57 @@ function pollChanLog() {
     if (stopping) return;
     let tail = '';
     try {
-      const buf = fs.readFileSync(logFile);
-      tail = buf.subarray(Math.max(0, buf.length - 65536)).toString('utf8');
+      const fd = fs.openSync(logFile, 'r');
+      try {
+        const size = fs.fstatSync(fd).size;
+        const len = Math.min(size, 65536);
+        const buf = Buffer.alloc(len);
+        fs.readSync(fd, buf, 0, len, size - len);
+        tail = buf.toString('utf8');
+      } finally { fs.closeSync(fd); }
     } catch { return; }
-    
-    
+
+
     const all = [...tail.matchAll(new RegExp('https://((?!api\\.)[a-z0-9]+(?:-[a-z0-9]+)+\\.' + 'trycloud' + 'flare\\.com)', 'g'))];
     const host = all.length ? all[all.length - 1][1] : '';
     if (host && host !== CHAN_HOST) {
       CHAN_HOST = host;
-      log(("[chan] 临时通道域名: " + `${CHAN_HOST}`));
+      notice(("[chan] 临时通道域名: " + `${CHAN_HOST}`));
       LINKS = buildLinks();
       pushLinks('临时域名就绪');
     }
   }, 2000);
+}
+
+
+async function monToken() {
+  if (cfg.MON_TOKEN) return cfg.MON_TOKEN;
+  const f = path.join(FP, 'auto-discovery.json');
+  try {
+    const data = JSON.parse(fs.readFileSync(f, 'utf8'));
+    const token = data.token || (data.data || {}).token || '';
+    if (token) return token;
+  } catch {}
+  const suffix = cleanName(`${NAME}-${(env.SERVER_UUID || '').slice(0, 8) || os.hostname()}`) || NAME;
+  const url = `${cfg.MON_SERVER.replace(/\/+$/, '')}/api/clients/register?name=${encodeURIComponent(suffix)}`;
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const resp = await postJson(url, cfg.MON_KEY, {});
+      const data = JSON.parse(resp);
+      const inner = (data && typeof data.data === 'object' && data.data) || data || {};
+      if (!inner.token) throw new Error(`注册响应里没有 token: ${resp.slice(0, 120)}`);
+      const tmp = f + '.tmp-' + process.pid;
+      fs.writeFileSync(tmp, JSON.stringify({ uuid: inner.uuid || '', token: inner.token }), { mode: 0o600 });
+      fs.renameSync(tmp, f);
+      notice("[mon] 自动发现注册完成，身份已保存到 .npm/auto-discovery.json（重启复用，不再重复建服务）");
+      return inner.token;
+    } catch (e) {
+      lastErr = e;
+      if (attempt < 3) await new Promise((r) => setTimeout(r, attempt * 3000));
+    }
+  }
+  throw new Error(`自动发现注册失败（已重试 3 次）: ${lastErr && lastErr.message}`);
 }
 
 
@@ -483,20 +566,36 @@ const PAGE_HTML = "<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset
 
 
 function startHttp() {
+
+
+  const publicHttp = env.PORT !== undefined || env.HTTP_PUBLIC === '1';
+  if (publicHttp && [PORTS.p3, PORTS.p4, PORTS.p5].includes(cfg.PORT)) {
+    warn("[http] PORT 与服务 TCP 端口冲突，跳过 HTTP 服务（不影响服务）");
+    return;
+  }
+  const host = publicHttp ? '0.0.0.0' : '127.0.0.1';
   const srv = http.createServer((req, res) => {
     const urlPath = (req.url || '/').split('?')[0];
-    if (urlPath === '/sub') {
-      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end(Buffer.from(LINKS.join('\n')).toString('base64'));
+    let body;
+    let ctype = 'text/plain; charset=utf-8';
+    if (urlPath === '/healthz' || urlPath === '/ping') {
+      body = 'ok';
+    } else if (urlPath === '/sub') {
+      body = Buffer.from(LINKS.join('\n')).toString('base64');
     } else if (urlPath === '/links') {
-      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end(LINKS.join('\n'));
+      body = LINKS.join('\n');
     } else {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(PAGE_HTML);
+      body = PAGE_HTML;
+      ctype = 'text/html; charset=utf-8';
     }
+    res.writeHead(200, {
+      'Content-Type': ctype,
+      'Content-Length': Buffer.byteLength(body),
+      'Cache-Control': 'no-store',
+    });
+    res.end(req.method === 'HEAD' ? undefined : body);
   });
-  srv.listen(cfg.PORT, () => log(("[http] 健康检查/列表服务监听 :" + `${cfg.PORT}` + "（/sub /links）")));
+  srv.listen(cfg.PORT, host, () => log(("[http] 健康检查/列表服务监听 " + `${host}` + ":" + `${cfg.PORT}` + "（/sub /links）")));
   srv.on('error', (e) => warn('[http] 监听失败:', e.message));
 }
 
@@ -527,21 +626,34 @@ async function main() {
     warn(("[mon] KOM" + "ARI_SERVER 必填，且要再配 KOM" + "ARI_TOKEN 或 KOM" + "ARI_AD_KEY 其一，没配全，跳过 Kom" + "ari"));
   }
   log(("[启动] 机器名=" + `${NAME}` + (" TU" + "IC=") + `${PORTS.p1 || '关'}` + (" H" + "Y2=") + `${PORTS.p2 || '关'}` + (" Rea" + "lity=") + `${PORTS.p3 || '关'}` + (" Any" + "TLS=") + `${PORTS.p4 || '关'}` + (" Ar" + "go=") + `${CHAN_ON ? (CHAN_FIXED ? '固定(' + cfg.CHAN_DOMAIN + ')' : '临时') : '关'}` + (" Kom" + "ari=") + `${MON_ON ? '开' : '关'}` + " 推送=" + `${cfg.PUSH_TOKEN ? '开' : '关'}`));
-  startHttp(); 
+  startHttp();
 
   if (!ARCH) fatal(`不支持的架构: ${process.arch}（.so 只提供 amd64/arm64）`);
-  
+
   const libPaths = {};
-  try {
-    libPaths.core = await acquireLib('core');
-    if (CHAN_ON) libPaths.chan = await acquireLib('chan');
-    if (MON_ON) libPaths.mon = await acquireLib('mon');
-  } catch (e) {
-    fatal(`[native] .so 获取失败: ${e.message}（检查 LIB_BASE_URL / 网络，或把 .so 预置到 LIB_DIR / ./lib）`);
+  const libJobs = [['core', acquireLib('core')]];
+  if (CHAN_ON) libJobs.push(['chan', acquireLib('chan')]);
+  if (MON_ON) libJobs.push(['mon', acquireLib('mon')]);
+  const libResults = await Promise.allSettled(libJobs.map(([, p]) => p));
+  libJobs.forEach(([name], i) => {
+    const r = libResults[i];
+    if (r.status === 'fulfilled') { libPaths[name] = r.value; return; }
+    if (name === 'core') {
+      fatal(("[native] core.so 获取失败: " + `${r.reason.message}` + "（检查 LIB_BASE_URL / 网络，或把 .so 预置到 LIB_DIR / ./lib）"));
+    } else if (name === 'chan') {
+      CHAN_FAILED = true;
+      console.error((("[chan] chan.so 获取失败，跳过 Ar" + "go（不影响直连服务）: ") + `${r.reason.message}`));
+    } else {
+      MON_FAILED = true;
+      console.error((("[mon] mon.so 获取失败，跳过 Kom" + "ari（不影响服务）: ") + `${r.reason.message}`));
+    }
+  });
+  if (CHAN_ON && CHAN_FAILED && !DIRECT_ON) {
+    fatal("[chan] chan.so 获取失败且没有直连端口，没有可用入口，无法启动");
   }
 
-  
-  
+
+
   const coreSigs = { start: ("int StartSin" + "gBox(str)"), stop: ("int StopSin" + "gBox()") };
   const certFile = path.join(FP, 'cert.pem');
   const keyFile = path.join(FP, 'private.key');
@@ -550,75 +662,108 @@ async function main() {
   if (PORTS.p3 && !fs.existsSync(path.join(FP, 'key.txt'))) {
     coreSigs.genKey = ("int GenerateRea" + "lityKeyPair(str)");
   }
-  native.core = bindLib(libPaths.core, "core.so", coreSigs);
+  try {
+    native.core = bindLib(libPaths.core, "core.so", coreSigs);
+  } catch (e) {
+    fatal(`[native] ${e.message}`);
+  }
 
   loadUuid();
   if (CERT_ON) ensureCert();
   if (PORTS.p3) loadKeyPair();
 
-  CUR_IP = await getPublicIp();
+  CUR_IP = await fetchIpIsp();
   if (!CUR_IP && DIRECT_ON) fatal('[IP] 取不到公网 IP（IPv4、IPv6 都失败），直连端口已启用，无法启动');
   if (!CUR_IP) warn("[IP] 取不到公网 IP，chan-only 继续运行");
   else log(`[IP] 当前公网 ${CUR_IP.includes(':') ? 'IPv6' : 'IPv4'}: ${CUR_IP}`);
-  await fetchIsp();
 
   const configPath = path.join(FP, 'config.json');
-  fs.writeFileSync(configPath, JSON.stringify(buildConfig(), null, 2), { mode: 0o600 });
-  
+  const configTmp = configPath + '.tmp-' + process.pid;
+  fs.writeFileSync(configTmp, JSON.stringify(buildConfig(), null, 2), { mode: 0o600 });
+  fs.renameSync(configTmp, configPath);
+
   const rcSb = native.core.start(JSON.stringify({ config: configPath, workingDir: FP }));
   if (rcSb !== 0) fatal((("[core] StartSin" + "gBox 失败（rc=") + `${rcSb}` + "），无法启动（配置在 .npm/config.json）"));
   compStatus.A = 0;
   log("[core] 已在进程内启动");
 
-  if (CHAN_ON) {
-    native.chan = bindLib(libPaths.chan, "chan.so", {
-      start: ("int StartCloud" + "flared(str)"),
-      stop: ("int StopCloud" + "flared()"),
-      status: ("int Cloud" + "flaredStatus()"),
-    });
+  if (CHAN_ON && !CHAN_FAILED) {
+    try {
+      native.chan = bindLib(libPaths.chan, "chan.so", {
+        start: ("int StartCloud" + "flared(str)"),
+        stop: ("int StopCloud" + "flared()"),
+        status: ("int Cloud" + "flaredStatus()"),
+      });
+    } catch (e) {
+      CHAN_FAILED = true;
+      console.error(("[chan] " + `${e.message}` + ("；跳过 Ar" + "go（不影响直连服务）")));
+      if (!DIRECT_ON) fatal("[chan] chan.so 加载失败且没有直连端口，没有可用入口，无法启动");
+    }
+  }
+  if (CHAN_ON && !CHAN_FAILED) {
     let args;
     if (CHAN_FIXED) {
       args = [("tun" + "nel"), '--edge-ip-version', 'auto', '--no-autoupdate', 'run', '--token', cfg.CHAN_AUTH];
-      log(("[chan] 固定通道启动中，域名: " + `${cfg.CHAN_DOMAIN}`)); 
+      log(("[chan] 固定通道启动中，域名: " + `${cfg.CHAN_DOMAIN}`));
     } else {
-      
+
       try { fs.unlinkSync(path.join(FP, "chan.log")); } catch {}
       args = [("tun" + "nel"), '--edge-ip-version', 'auto', '--no-autoupdate', '--protocol', 'http2',
         '--logfile', path.join(FP, "chan.log"), '--url', `http://localhost:${PORTS.p5}`];
       log("[chan] 临时通道启动中，域名抓取轮询 .npm/chan.log");
     }
     const rcAg = native.chan.start(JSON.stringify({ args }));
-    if (rcAg !== 0) fatal((("[chan] StartCloud" + "flared 失败（rc=") + `${rcAg}` + "），无法启动"));
-    compStatus.B = 0;
-    if (!CHAN_FIXED) pollChanLog();
+    if (rcAg !== 0) {
+      CHAN_FAILED = true;
+      native.chan = null;
+      console.error((("[chan] StartCloud" + "flared 失败（rc=") + `${rcAg}` + ("），跳过 Ar" + "go（不影响直连服务）")));
+      if (!DIRECT_ON) fatal("[chan] 通道启动失败且没有直连端口，没有可用入口，无法启动");
+      LINKS = buildLinks();
+    } else {
+      compStatus.B = 0;
+      if (!CHAN_FIXED) pollChanLog();
+    }
   }
 
-  if (MON_ON) {
-    native.mon = bindLib(libPaths.mon, "mon.so", {
-      start: ("int StartKom" + "ari(str)"),
-      status: ("int Kom" + "ariStatus()"),
-      
-    });
-    
-    
-    
-    const args = ['-e', cfg.MON_SERVER, '--disable-auto-update', '--disable-web-ssh'];
-    if (cfg.MON_TOKEN) args.push('-t', cfg.MON_TOKEN);
-    else args.push('--auto-discovery', cfg.MON_KEY);
-    const rcKo = native.mon.start(JSON.stringify({ args }));
-    if (rcKo !== 0) fatal((("[mon] StartKom" + "ari 失败（rc=") + `${rcKo}` + "），无法启动"));
-    compStatus.C = 0;
-    log("[mon] 已在进程内启动");
+  if (MON_ON && !MON_FAILED) {
+    try {
+      native.mon = bindLib(libPaths.mon, "mon.so", {
+        start: ("int StartKom" + "ari(str)"),
+        status: ("int Kom" + "ariStatus()"),
+
+      });
+      const token = await monToken();
+
+
+
+      const args = ['-e', cfg.MON_SERVER, '--disable-auto-update', '--disable-web-ssh', '-t', token];
+      const rcKo = native.mon.start(JSON.stringify({ args }));
+      if (rcKo !== 0) throw new Error((("StartKom" + "ari 失败（rc=") + `${rcKo}` + "）"));
+      compStatus.C = 0;
+      log(("[mon] 已在进程内启动（" + `${cfg.MON_TOKEN ? 'TOKEN' : '自动发现转 TOKEN'}` + " 模式）"));
+    } catch (e) {
+
+      MON_FAILED = true;
+      native.mon = null;
+      console.error(("[mon] " + `${e.message}` + ("；跳过 Kom" + "ari，不影响服务运行")));
+    }
   }
 
   LINKS = buildLinks();
   if (LINKS.length) log('[链接]\n' + LINKS.join('\n'));
   await pushLinks('启动');
+  let hourlyRunning = false;
   setInterval(() => {
+    if (hourlyRunning) return;
+    hourlyRunning = true;
     (async () => {
-      const ip = await getPublicIp();
-      if (ip && ip !== CUR_IP) { CUR_IP = ip; await fetchIsp(); LINKS = buildLinks(); }
-      pushLinks('每小时');
+      try {
+        const ip = await fetchIpIsp();
+        if (ip && ip !== CUR_IP) { CUR_IP = ip; LINKS = buildLinks(); }
+        await pushLinks('每小时');
+      } finally {
+        hourlyRunning = false;
+      }
     })();
   }, 3600 * 1000);
   startWatchdog();
@@ -634,8 +779,8 @@ async function main() {
 function shutdown() {
   if (stopping) return;
   stopping = true;
-  
-  
+
+
   try { if (native.chan) native.chan.stop(); } catch {}
   try { if (native.core) native.core.stop(); } catch {}
   setTimeout(() => process.exit(0), 300);
@@ -643,4 +788,4 @@ function shutdown() {
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 
-main().catch((e) => { console.error('[致命错误]', e.message); process.exit(1); });
+main().catch((e) => { console.error('[致命错误]', e.message); platformRestartDelay(); process.exit(1); });

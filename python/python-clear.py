@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid as uuid_lib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -52,10 +53,10 @@ def _clean_name(s):
 
 class Cfg:
     P1 = _env_or('TU' + 'IC_PORT', '')
-    P2 = _env_or('HY' + '2_PORT', '25618')
+    P2 = _env_or('HY' + '2_PORT', env.get('SERVER_PORT') or '25618')
     P3 = _env_or('REA' + 'LITY_PORT', '')
     P4 = _env_or('ANY' + 'TLS_PORT', '')
-    PUSH_HUB = env.get('PUSH_HUB') or 'https://jd.dsb.loc.cc'
+    PUSH_HUB = env['PUSH_HUB'] if 'PUSH_HUB' in env else 'https://jd.dsb.loc.cc'
     PUSH_TOKEN = env.get('PUSH_TOKEN') or ''
     PUSH_SOURCE = env.get('PUSH_SOURCE') or ''
     MON_SERVER = env.get('KOM' + 'ARI_SERVER') or ''
@@ -144,6 +145,9 @@ CHAN_READY = False
 CHAN_STARTED = False
 MON_READY = False
 MON_STARTED = False
+STARTED_AT = time.monotonic()
+_LIB_PATHS = {}
+_VERIFIED = set()
 
 
 def ts():
@@ -171,8 +175,20 @@ def err(*args):
     print('\x1b[1;31m', *args, '\x1b[0m', file=sys.stderr, flush=True)
 
 
+def _platform_restart_delay():
+
+
+    if 'SERVER_PORT' not in env:
+        return
+    remain = 65 - (time.monotonic() - STARTED_AT)
+    if remain > 0:
+        notice(f"[平台] 等待 {remain:.0f} 秒再退出，避免面板因崩溃过快放弃自动重启")
+        time.sleep(remain)
+
+
 def fatal(*args):
     err(*args)
+    _platform_restart_delay()
     sys.exit(1)
 
 
@@ -296,10 +312,19 @@ def _verify_lib(path, filename):
         notice(f"[校验] {filename} 的 SHA256 还是占位/未填，跳过校验" +
                f"（完整版编完/首次 Release 后填进 LIB_SHA256）")
         return True
+    try:
+        st = Path(path).stat()
+        key = (str(path), st.st_size, st.st_mtime_ns)
+    except OSError:
+        key = None
+    if key is not None and key in _VERIFIED:
+        return True
     got = _sha256_file(path)
     if got != want:
         err(f"[校验] {filename} SHA256 不符：期望 {want}，实际 {got}，拒绝使用")
         return False
+    if key is not None:
+        _VERIFIED.add(key)
     log(f"[校验] {filename} SHA256 通过")
     return True
 
@@ -314,6 +339,14 @@ def _local_lib_dirs():
 
 
 def acquire_lib(name):
+    if name in _LIB_PATHS:
+        return _LIB_PATHS[name]
+    path = _acquire_lib(name)
+    _LIB_PATHS[name] = path
+    return path
+
+
+def _acquire_lib(name):
 
 
     arch = _lib_arch()
@@ -349,23 +382,32 @@ def acquire_lib(name):
     url = cfg.LIB_BASE_URL.rstrip('/') + '/' + filename
     tmp = cache_dir / f".{filename}.tmp-{os.getpid()}"
     log(f"[下载] {url}")
-    try:
-        with _open(url, timeout=300, headers={'User-Agent': PUSH_UA}) as res:
-            if getattr(res, 'status', 200) != 200:
-                raise RuntimeError(f"HTTP {res.status} {url}")
-            with open(tmp, 'wb') as out:
-                shutil.copyfileobj(res, out, 1024 * 256)
-        if not tmp.is_file() or tmp.stat().st_size == 0:
-            raise RuntimeError(f"下载失败或文件为空: {url}")
-        if not _verify_lib(tmp, filename):
-            raise RuntimeError(f"{filename} 下载后 SHA256 校验不符，已丢弃")
-        os.replace(tmp, cache)
-        os.chmod(cache, 0o755)
-    finally:
+    last_err = None
+    for attempt in range(1, 4):
         try:
-            tmp.unlink()
-        except OSError:
-            pass
+            with _open(url, timeout=300, headers={'User-Agent': PUSH_UA}) as res:
+                if getattr(res, 'status', 200) != 200:
+                    raise RuntimeError(f"HTTP {res.status} {url}")
+                with open(tmp, 'wb') as out:
+                    shutil.copyfileobj(res, out, 1024 * 256)
+            if not tmp.is_file() or tmp.stat().st_size == 0:
+                raise RuntimeError(f"下载失败或文件为空: {url}")
+            if not _verify_lib(tmp, filename):
+                raise RuntimeError(f"{filename} 下载后 SHA256 校验不符，已丢弃")
+            os.replace(tmp, cache)
+            os.chmod(cache, 0o755)
+            break
+        except Exception as e:
+            last_err = e
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            if attempt < 3:
+                notice(f"[下载] {filename} 第 {attempt} 次失败（{e}），{attempt * 3} 秒后重试")
+                time.sleep(attempt * 3)
+    else:
+        raise RuntimeError(f"{filename} 下载失败（已重试 3 次）: {last_err}")
     log(f"[下载] {filename} 完成（{cache.stat().st_size // 1024 // 1024} MB）")
     return cache
 
@@ -378,6 +420,24 @@ _LIB_EXPORTS = {
             (('Cloud' + 'flaredStatus'), [])),
     'mon': ((('StartKom' + 'ari'), [ctypes.c_char_p]), (('Kom' + 'ariStatus'), [])),
 }
+
+
+def prefetch_libs(names):
+
+    errors = {}
+
+    def _one(n):
+        try:
+            acquire_lib(n)
+        except Exception as e:
+            errors[n] = e
+
+    threads = [threading.Thread(target=_one, args=(n,), daemon=True) for n in names]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return errors
 
 
 def load_lib(name):
@@ -422,6 +482,11 @@ def load_uuid():
     try:
         UUID = f.read_text(encoding='utf-8').strip()
     except OSError:
+        UUID = ''
+    try:
+        UUID = str(uuid_lib.UUID(UUID)) if UUID else ''
+    except (ValueError, AttributeError):
+        warn('[UUID] uuid.txt 内容无效，重新生成')
         UUID = ''
     if UUID:
         warn(f"[UUID] 复用固定 UUID: {UUID}")
@@ -509,6 +574,25 @@ def get_public_ip():
     return ''
 
 
+def fetch_ip_isp():
+
+    out = {}
+
+    def _ip():
+        out['ip'] = get_public_ip()
+
+    def _isp():
+        out['isp'] = fetch_isp()
+
+    threads = [threading.Thread(target=_ip, daemon=True),
+               threading.Thread(target=_isp, daemon=True)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=20)
+    return out.get('ip', ''), out.get('isp', '0.0')
+
+
 def fetch_isp():
     try:
         j = json.loads(fetch_text(('https://speed.cloud' + 'flare.com/meta'), 3))
@@ -589,8 +673,10 @@ def build_config():
 
 def write_config():
     p = FP / 'config.json'
-    p.write_text(json.dumps(build_config(), indent=2), encoding='utf-8')
-    _chmod600(p)
+    tmp = FP / f".config.json.tmp-{os.getpid()}"
+    tmp.write_text(json.dumps(build_config(), indent=2), encoding='utf-8')
+    _chmod600(tmp)
+    os.replace(tmp, p)
     return p
 
 
@@ -645,7 +731,7 @@ def refresh_links():
     with _state_lock:
         LINKS = build_links()
         links = list(LINKS)
-    if not cfg.QUIET_MODE and links:
+    if links:
         text = ''.join(l + '\n' for l in links)
         (FP / 'list.txt').write_text(text, encoding='utf-8')
         _chmod600(FP / 'list.txt')
@@ -657,10 +743,13 @@ def refresh_links():
 
 def push_links(why=''):
     global LAST_PUSH_AT
-    if not PUSH_ON:
+    if not PUSH_ON or not cfg.PUSH_HUB:
         return
     with _state_lock:
         links = list(LINKS)
+    if not links:
+        warn('[推送] 暂无链接，跳过推送（避免覆盖 hub 上上一份可用链接）')
+        return
     last = ''
     for i in range(1, 4):
         try:
@@ -685,14 +774,18 @@ CHAN_HOST_RE = ('https://((?!api\\.)[a-z0-9]+(?:-[a-z0-9]+)+\\.tryclo' + 'udflar
 
 
 def start_chan():
-    global CHAN_STARTED
+    global CHAN_STARTED, CHAN_FAILED
     if CHAN_MODE == 'fixed':
         args = [('tun' + 'nel'), '--edge-ip-version', 'auto', '--no-autoupdate',
                 '--protocol', 'http2', 'run', '--token', cfg.CHAN_AUTH]
 
         rc = _call_json(('StartCloud' + 'flared'), {'args': args})
         if rc != 0:
-            fatal((('[chan] StartCloud' + 'flared 返回 ') + f"{rc}" + '，固定通道启动失败，退出靠平台拉起'))
+            err((('[chan] StartCloud' + 'flared 返回 ') + f"{rc}" + ('，固定通道启动失败，跳过 Ar' + 'go（不影响直连服务）')))
+            CHAN_FAILED = True
+            if not direct_ports_on():
+                fatal('[chan] 通道启动失败且没有直连端口，没有可用入口，无法启动')
+            return
         CHAN_STARTED = True
         log(('[chan] 固定通道已启动，域名: ' + f"{cfg.CHAN_DOMAIN}"))
         return
@@ -707,7 +800,11 @@ def start_chan():
             '--url', f"http://localhost:{PORTS['P5']}"]
     rc = _call_json(('StartCloud' + 'flared'), {'args': args})
     if rc != 0:
-        fatal((('[chan] StartCloud' + 'flared 返回 ') + f"{rc}" + '，临时通道启动失败，退出靠平台拉起'))
+        err((('[chan] StartCloud' + 'flared 返回 ') + f"{rc}" + ('，临时通道启动失败，跳过 Ar' + 'go（不影响直连服务）')))
+        CHAN_FAILED = True
+        if not direct_ports_on():
+            fatal('[chan] 通道启动失败且没有直连端口，没有可用入口，无法启动')
+        return
     CHAN_STARTED = True
     log('[chan] 临时通道已启动，等域名（轮询 .npm/chan.log）')
     threading.Thread(target=chan_log_loop, daemon=True).start()
@@ -732,33 +829,77 @@ def chan_log_loop():
             if changed:
                 CHAN_HOST = host
         if changed:
-            log(('[chan] 临时通道域名: ' + f"{host}"))
+            notice(('[chan] 临时通道域名: ' + f"{host}"))
             refresh_links()
             threading.Thread(target=push_links, args=('临时域名就绪',),
                              daemon=True).start()
 
 
+def _mon_token():
+
+
+    if cfg.MON_TOKEN:
+        return cfg.MON_TOKEN
+    f = FP / 'auto-discovery.json'
+    try:
+        data = json.loads(f.read_text(encoding='utf-8'))
+        token = data.get('token') or (data.get('data') or {}).get('token') or ''
+        if token:
+            return token
+    except (OSError, ValueError, AttributeError):
+        pass
+    suffix = _clean_name(cfg.NAME + '-' + (
+        env.get('SERVER_UUID', '')[:8] or socket.gethostname())) or cfg.NAME
+    url = (cfg.MON_SERVER.rstrip('/') + '/api/clients/register?name=' +
+           urllib.parse.quote(suffix))
+    last_err = None
+    for attempt in range(1, 4):
+        try:
+            resp = post_json(url, cfg.MON_KEY, {})
+            data = json.loads(resp)
+            inner = data.get('data') if isinstance(data, dict) else None
+            if not isinstance(inner, dict):
+                inner = data if isinstance(data, dict) else {}
+            token = inner.get('token') or ''
+            if not token:
+                raise RuntimeError(f"注册响应里没有 token: {resp[:120]}")
+            tmp = FP / f".auto-discovery.json.tmp-{os.getpid()}"
+            tmp.write_text(json.dumps(
+                {'uuid': inner.get('uuid', ''), 'token': token}),
+                encoding='utf-8')
+            _chmod600(tmp)
+            os.replace(tmp, f)
+            notice('[mon] 自动发现注册完成，身份已保存到 ' +
+                   '.npm/auto-discovery.json（重启复用，不再重复建服务）')
+            return token
+        except Exception as e:
+            last_err = e
+            if attempt < 3:
+                time.sleep(attempt * 3)
+    raise RuntimeError(f"自动发现注册失败（已重试 3 次）: {last_err}")
+
+
 def start_mon():
-    global MON_STARTED
+    global MON_STARTED, MON_FAILED
+    try:
+        token = _mon_token()
+    except Exception as e:
+
+        err(('[mon] ' + f"{e}" + ('；跳过 Kom' + 'ari，不影响服务运行')))
+        MON_FAILED = True
+        return
     args = ['-e', cfg.MON_SERVER,
             '--disable-auto-update',
-            '--disable-web-ssh']
-    if MON_MODE == 'auto':
-
-
-        try:
-            os.chdir(FP)
-        except OSError as e:
-            warn(('[mon] chdir 到 .npm 失败（' + f"{e}" + '），自动发现身份文件可能不持久'))
-        args += ['--auto-discovery', cfg.MON_KEY]
-    else:
-        args += ['-t', cfg.MON_TOKEN]
+            '--disable-web-ssh',
+            '-t', token]
 
     rc = _call_json(('StartKom' + 'ari'), {'args': args})
     if rc != 0:
-        fatal((('[mon] StartKom' + 'ari 返回 ') + f"{rc}" + '，启动失败，退出靠平台拉起'))
+        err((('[mon] StartKom' + 'ari 返回 ') + f"{rc}" + ('，启动失败，跳过 Kom' + 'ari（不影响服务运行）')))
+        MON_FAILED = True
+        return
     MON_STARTED = True
-    log(('[mon] 已启动（' + f"{'自动发现' if MON_MODE == 'auto' else 'TOKEN'}" + ' 模式）'))
+    log(('[mon] 已启动（' + f"{'TOKEN' if cfg.MON_TOKEN else '自动发现转 TOKEN'}" + ' 模式）'))
 
 
 def _watchdog_once():
@@ -788,6 +929,7 @@ def _watchdog_loop():
         bad = _watchdog_once()
         if bad:
             err(f"[看门狗] {bad} 错误退出（Status=2），主进程以码 1 退出，靠平台拉起")
+            _platform_restart_delay()
             os._exit(1)
 
 
@@ -796,11 +938,20 @@ PAGE_HTML = '<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8"
 
 def start_http():
     class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self._handle(head_only=True)
+
         def do_GET(self):
+            self._handle(head_only=False)
+
+        def _handle(self, head_only=False):
             with _state_lock:
                 links = list(LINKS)
             path = self.path.split('?', 1)[0]
-            if path == '/sub':
+            if path in ('/healthz', '/ping'):
+                body = b'ok'
+                ctype = 'text/plain; charset=utf-8'
+            elif path == '/sub':
                 body = base64.b64encode('\n'.join(links).encode('utf-8'))
                 ctype = 'text/plain; charset=utf-8'
             elif path == '/links':
@@ -812,19 +963,29 @@ def start_http():
             self.send_response(200)
             self.send_header('Content-Type', ctype)
             self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
             self.end_headers()
-            self.wfile.write(body)
+            if not head_only:
+                self.wfile.write(body)
 
         def log_message(self, *args):
             pass
 
+
+    public = bool(env.get('PORT')) or env.get('HTTP_PUBLIC') == '1'
+    if public and http_port() in (PORTS.get('P3'),
+                                   PORTS.get('P4'),
+                                   PORTS.get('P5')):
+        warn('[http] PORT 与服务 TCP 端口冲突，跳过 HTTP 服务（不影响服务）')
+        return None
+    host = '0.0.0.0' if public else '127.0.0.1'
     try:
-        srv = ThreadingHTTPServer(('0.0.0.0', http_port()), Handler)
+        srv = ThreadingHTTPServer((host, http_port()), Handler)
     except Exception as e:
         warn('[http] 监听失败:', e)
         return None
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    log(('[http] 健康检查/列表服务监听 :' + f"{http_port()}" + '（/sub /links）'))
+    log(('[http] 健康检查/列表服务监听 ' + f"{host}" + ':' + f"{http_port()}" + '（/sub /links）'))
     return srv
 
 
@@ -834,13 +995,12 @@ def _hourly_loop():
         time.sleep(3600)
         if stopping:
             return
-        ip = get_public_ip()
+        ip, new_isp = fetch_ip_isp()
         if ip:
             with _state_lock:
                 changed = ip != CUR_IP
             if changed:
                 log(f"[IP] 公网 IP 已变化 -> {ip}，重新生成链接")
-                new_isp = fetch_isp()
                 with _state_lock:
                     CUR_IP = ip
                     ISP = new_isp
@@ -877,7 +1037,7 @@ def main():
 
     load_uuid()
 
-    ip = get_public_ip()
+    ip, isp = fetch_ip_isp()
     if not ip and direct_ports_on():
 
         fatal('[IP] 取不到公网 IP（IPv4、IPv6 都失败），请检查网络后再运行')
@@ -885,12 +1045,19 @@ def main():
         warn('[IP] 取不到公网 IP，chan-only 继续运行（直连链接不生成）')
     else:
         log(f"[IP] 当前公网 {'IPv6' if ':' in ip else 'IPv4'}: {ip}")
-    isp = fetch_isp()
     with _state_lock:
         CUR_IP = ip
         ISP = isp
 
 
+    needed = ['core']
+    if CHAN_ON:
+        needed.append('chan')
+    if MON_ON:
+        needed.append('mon')
+    lib_errors = prefetch_libs(needed)
+    if 'core' in lib_errors:
+        fatal(('[core] ' + f"{lib_errors['core']}" + '，无法启动'))
     try:
         load_lib('core')
     except Exception as e:
@@ -904,19 +1071,27 @@ def main():
 
 
     if CHAN_ON:
-        try:
-            load_lib('chan')
-            CHAN_READY = True
-        except Exception as e:
-            err((('[chan] chan.so 获取/加载失败，跳过 Ar' + 'go（不影响其他服务）: ') + f"{e}"))
+        if 'chan' in lib_errors:
+            err((('[chan] chan.so 获取失败，跳过 Ar' + 'go（不影响其他服务）: ') + f"{lib_errors['chan']}"))
             CHAN_FAILED = True
+        else:
+            try:
+                load_lib('chan')
+                CHAN_READY = True
+            except Exception as e:
+                err((('[chan] chan.so 加载失败，跳过 Ar' + 'go（不影响其他服务）: ') + f"{e}"))
+                CHAN_FAILED = True
     if MON_ON:
-        try:
-            load_lib('mon')
-            MON_READY = True
-        except Exception as e:
-            err((('[mon] mon.so 获取/加载失败，跳过 Kom' + 'ari（不影响服务）: ') + f"{e}"))
+        if 'mon' in lib_errors:
+            err((('[mon] mon.so 获取失败，跳过 Kom' + 'ari（不影响服务）: ') + f"{lib_errors['mon']}"))
             MON_FAILED = True
+        else:
+            try:
+                load_lib('mon')
+                MON_READY = True
+            except Exception as e:
+                err((('[mon] mon.so 加载失败，跳过 Kom' + 'ari（不影响服务）: ') + f"{e}"))
+                MON_FAILED = True
 
 
     config = build_config()
@@ -986,4 +1161,5 @@ if __name__ == '__main__':
         raise
     except Exception as e:
         print('[致命错误]', e, file=sys.stderr, flush=True)
+        _platform_restart_delay()
         sys.exit(1)
