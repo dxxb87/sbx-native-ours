@@ -19,7 +19,9 @@ sbx-native-ours / python/app.py — 单进程 native 版节点脚本（Python �
     带查询串会 404，早数据走 Sec-WebSocket-Protocol 头）。
   - 新增 AnyTLS 直连入站（ANYTLS_PORT，默认关）。
   - 没有 sshx、没有每日 05:00 全量重启；子进程保活拉起改为看门狗
-    poll Status，错误退出（Status=2）主进程 os._exit(1) 靠平台拉起。
+    poll 三组件 Status（core/隧道/Komari 都查）：core 停了（Status
+    1 或 2）或隧道/Komari 错误退出（Status=2），主进程 os._exit(1)
+    靠平台拉起，不假活。
   - 下载对象从 sing-box/cloudflared/komari 二进制变成三个 .so，
     按架构拼文件名、缓存到数据目录 native/、SHA256 钉校验（见下）。
   - 配置口径、cf-node-hub 推送、直连链接格式、安静模式与子进程版一致。
@@ -29,9 +31,9 @@ sbx-native-ours / python/app.py — 单进程 native 版节点脚本（Python �
   komari-linux-<arch>.so（x86_64→amd64，aarch64→arm64，其余架构
   没有构建，直接报错）。获取顺序：LIB_DIR 里有就用本地的，其次脚本
   同目录 lib/，再其次数据目录 native/ 缓存，都没有才从 LIB_BASE_URL 下载。
-  LIB_BASE_URL 默认指向本仓库 v0.1.0 Release，可用环境变量覆盖。
-  SHA256 写死在下面 LIB_SHA256 里（v0.1.0 Release 的 SHA256SUMS 值，
-  amd64/arm64 六个齐全）；本地文件、缓存、
+  LIB_BASE_URL 默认指向本仓库 v0.2.0 Release，可用环境变量覆盖。
+  SHA256 写死在下面 LIB_SHA256 里（待 v0.2.0 Release 发出后回填
+  其 SHA256SUMS 值，现为 v0.1.0 旧值占位）；本地文件、缓存、
   新下载都校验，不符的下载直接丢弃、缓存不符自动重下。
   FORCE_DOWNLOAD=1 只忽略数据目录 native/ 缓存强制重下，不影响 LIB_DIR /
   lib/ 的本地文件（本地优先是排障/离线部署的口子）。
@@ -70,7 +72,7 @@ sbx-native-ours / python/app.py — 单进程 native 版节点脚本（Python �
                  原地刷新，非 TTY 只打一次，防管道写满卡死），致命错误
                  和校验警告始终打印；0 = 完整日志 + list.txt/sub.txt 落盘
   FORCE_DOWNLOAD 1 = 忽略数据目录 native/ 缓存、强制重新下载 .so（排障用）
-  LIB_BASE_URL   .so 下载基址（默认 v0.1.0 Release）
+  LIB_BASE_URL   .so 下载基址（默认 v0.2.0 Release）
   LIB_DIR        本地 .so 目录，填了优先用本地、不下载
                  （相对路径按脚本所在目录解析）
 
@@ -179,8 +181,8 @@ class Cfg:
     PORT = env.get("PORT") or 3000
     QUIET_MODE = 1   # 1 = 安静模式，0 = 日志模式
     FORCE_DOWNLOAD = 0  # 1 = 强制重新下载 .so，0 = 用缓存
-    # 默认 v0.1.0 Release，环境变量可覆盖
-    LIB_BASE_URL = env.get("LIB_BASE_URL") or "https://github.com/dxxb87/sbx-native-ours/releases/download/v0.1.0"
+    # 默认 v0.2.0 Release，环境变量可覆盖
+    LIB_BASE_URL = env.get("LIB_BASE_URL") or "https://github.com/dxxb87/sbx-native-ours/releases/download/v0.2.0"
     LIB_DIR = env.get("LIB_DIR") or ""  # 本地 .so 目录，填了优先用本地不下载
     NAME = _clean_name(PUSH_SOURCE or socket.gethostname()) or "unknown"
 
@@ -192,7 +194,8 @@ for _k in ("ARGO_TEMP", "QUIET_MODE", "FORCE_DOWNLOAD", "NAIVE"):
     if env.get(_k):
         setattr(Cfg, _k, 1 if env[_k] == "1" else 0)
 
-# .so 的 SHA256 钉校验：v0.1.0 Release 的 SHA256SUMS 值，六个齐全
+# .so 的 SHA256 钉校验：待 v0.2.0 Release 发出后回填其 SHA256SUMS 值
+# （现为 v0.1.0 旧值占位，新 Release 产物校验会不符，回填前勿发版部署）
 LIB_SHA256 = {
     "sbx-linux-amd64.so": "29bdf6bcf480dacc45378b18749ca5e2bb804956cffa5716683908ab2e3ac0f5",
     "bot-linux-amd64.so": "c94d7d7191968c9b6a099d4d1653033f210df18544f4747ab0f338a8c47d0f17",
@@ -259,6 +262,7 @@ _state_lock = threading.RLock()  # 必须可重入：持锁时调用 build_links
 LIBS = {}
 FNS = {}
 SB_STARTED = False
+SB_RESTARTING = False  # Naive 续期 Stop+Start 窗口内看门狗跳过 core 检查
 BOT_READY = False     # bot.so 已拿到并加载（决定 VMess 入站进不进配置）
 BOT_STARTED = False
 KOMARI_READY = False
@@ -537,6 +541,7 @@ def apply_memory_tiers():
 
 # native 接口（完整版 .so）：payload 都是 JSON 字符串，返回 int，0 = 成功
 #   sbx.so:    StartSingBox({config, workingDir}) 非阻塞 / StopSingBox()
+#              SingBoxStatus() 0 运行/1 干净停/2 错误退出/3 未启动
 #              GenerateTLSKeyPair({certPath, keyPath, serverName})
 #              GenerateRealityKeyPair({keyPath}) 写 "PrivateKey:/PublicKey:" 两行
 #   bot.so:    StartCloudflared({args}) / StopCloudflared()
@@ -545,6 +550,7 @@ def apply_memory_tiers():
 # 注意 StartSingBox 的 config 是配置文件路径（POC 版即如此），不是内联 JSON
 _LIB_EXPORTS = {
     "sbx": (("StartSingBox", [ctypes.c_char_p]), ("StopSingBox", []),
+            ("SingBoxStatus", []),
             ("GenerateTLSKeyPair", [ctypes.c_char_p]),
             ("GenerateRealityKeyPair", [ctypes.c_char_p])),
     "bot": (("StartCloudflared", [ctypes.c_char_p]), ("StopCloudflared", []),
@@ -1102,6 +1108,8 @@ def _naive_renew_loop():
             warn("[Naive 证书] 续期后校验不通过，保留运行中旧证书")
             continue
         log(f"[Naive 证书] 续期成功（剩余 {days} 天），重启 sing-box 加载新证书")
+        global SB_RESTARTING
+        SB_RESTARTING = True  # Stop+Start 窗口内看门狗别把 core 干净停当死亡
         try:
             FNS["StopSingBox"]()
             rc = _call_json("StartSingBox",
@@ -1113,6 +1121,8 @@ def _naive_renew_loop():
         except Exception as e:
             err(f"[Naive 证书] sing-box 重启出错: {e}，退出靠平台拉起")
             os._exit(1)
+        finally:
+            SB_RESTARTING = False
 
 
 # ---------------- 公网 IP / ISP（同子进程版）----------------
@@ -1448,25 +1458,30 @@ def start_komari():
 
 # ---------------- 看门狗 ----------------
 def _watchdog_once():
-    """查一轮 Status，返回错误退出的组件名，没有返回 None。
-    只查跑了的、且 .so 有 Status 导出的（POC 版没有，跳过并已在加载时报错）。
+    """查一轮 Status，返回 (组件名, Status)，没有异常返回 None。
+    只查跑了的、且 .so 有 Status 导出的（旧版 sbx.so 没有 SingBoxStatus
+    时降级跳过 core，加载时已提示）。
     Status 编码：0 运行 / 1 干净停 / 2 错误退出 / 3 未启动。
-    只对 2 动作（规格）；1 是我们自己 Stop 后的状态，正常运行中不该出现。"""
+    core 是核心组件：停了（1 或 2）节点全断，都触发整进程退出；
+    cloudflared/Komari 只对 2 动作，1 只警告（同原规格）。
+    Naive 续期重启 core 的窗口（SB_RESTARTING）内跳过 core 检查。"""
     if stopping:
         return None
     checks = []
+    if SB_STARTED and not SB_RESTARTING and "SingBoxStatus" in FNS:
+        checks.append(("sing-box", FNS["SingBoxStatus"], (1, 2)))
     if BOT_STARTED and "CloudflaredStatus" in FNS:
-        checks.append(("cloudflared", FNS["CloudflaredStatus"]))
+        checks.append(("cloudflared", FNS["CloudflaredStatus"], (2,)))
     if KOMARI_STARTED and "KomariStatus" in FNS:
-        checks.append(("komari", FNS["KomariStatus"]))
-    for name, fn in checks:
+        checks.append(("komari", FNS["KomariStatus"], (2,)))
+    for name, fn, bad_statuses in checks:
         try:
             status = fn()
         except Exception as e:
             err(f"[看门狗] {name} Status 调用出错: {e}")
             continue
-        if status == 2:
-            return name
+        if status in bad_statuses:
+            return name, status
     return None
 
 
@@ -1475,7 +1490,8 @@ def _watchdog_loop():
         time.sleep(5)
         bad = _watchdog_once()
         if bad:
-            err(f"[看门狗] {bad} 错误退出（Status=2），主进程以码 1 退出，靠平台拉起")
+            name, status = bad
+            err(f"[看门狗] {name} 已停止（Status={status}），主进程以码 1 退出，靠平台拉起")
             os._exit(1)
 
 
@@ -1541,8 +1557,20 @@ def _hourly_loop():
         push_links("每小时")
 
 
+def _sb_alive():
+    """状态行 SB 实时判断：有 SingBoxStatus 导出就查它（0=运行），
+    旧 .so 无导出或调用出错时回退静态标志 SB_STARTED。"""
+    fn = FNS.get("SingBoxStatus")
+    if fn is None or SB_RESTARTING:
+        return SB_STARTED
+    try:
+        return fn() == 0
+    except Exception:
+        return SB_STARTED
+
+
 def status_line():
-    parts = ["SB✓" if SB_STARTED else "SB✗"]
+    parts = ["SB✓" if _sb_alive() else "SB✗"]
     if ARGO_ON:
         parts.append("AG✓" if BOT_STARTED else "AG✗")
     if KOMARI_ON:
