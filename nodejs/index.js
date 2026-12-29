@@ -7,8 +7,10 @@
  * 加载进 Node 主进程内运行（Go 侧内部 goroutine），平台上只剩一个进程。
  * 配置口径、链接格式、cf-node-hub 推送、安静模式与 singbox-js 一致；
  * Argo 入站是 VMess+WS（不是 VLESS），另有 AnyTLS 直连可选。
- * 无 sshx、无每日定时重启：某个组件错误退出由看门狗 fatal 退出整进程，
- * 交给平台拉起（Komari 本身也没有进程内 Stop，停它等于停整进程）。
+ * 无 sshx、无每日定时重启：看门狗 poll 三组件 Status（core/隧道/
+ * Komari 都查），core 停了（Status 1 或 2）或隧道/Komari 错误退出
+ * （Status=2）由看门狗 fatal 退出整进程，交给平台拉起，不假活
+ * （Komari 本身也没有进程内 Stop，停它等于停整进程）。
  * 启动最早处强制 RLIMIT_CORE=0 禁止 core dump（无开关）：native 崩溃
  * 不留几百 MB 的 core 文件吃磁盘配额。
  *
@@ -49,7 +51,7 @@
  *                  抓域名靠它）
  *   FORCE_DOWNLOAD 1 = 忽略 .npm/native 缓存、强制重新下载 .so（排障用；
  *                  LIB_DIR / ./lib 里预置的本地 .so 仍优先）
- *   LIB_BASE_URL   .so 下载基址（默认 v0.1.0 Release）
+ *   LIB_BASE_URL   .so 下载基址（默认 v0.2.0 Release）
  *   LIB_DIR        本地 .so 目录，填了优先用里面的（sbx-linux-<arch>.so
  *                  或 sbx.so 命名都认），其次 ./lib，最后才下载
  *
@@ -133,8 +135,8 @@ const cfg = {
   PORT: parseInt(env.PORT || '3000', 10) || 3000,
   QUIET_MODE: 1,   // 1 = 安静模式，0 = 日志模式
   FORCE_DOWNLOAD: 0,  // 1 = 强制重新下载 .so（排障用），0 = 用缓存
-  // 默认 v0.1.0 Release，环境变量可覆盖
-  LIB_BASE_URL: env.LIB_BASE_URL || 'https://github.com/dxxb87/sbx-native-ours/releases/download/v0.1.0',
+  // 默认 v0.2.0 Release，环境变量可覆盖
+  LIB_BASE_URL: env.LIB_BASE_URL || 'https://github.com/dxxb87/sbx-native-ours/releases/download/v0.2.0',
   LIB_DIR: env.LIB_DIR || '',
 };
 // 开关优先级：先看环境变量，填了 1/0 就听环境变量的；没填才看上面代码里的数字
@@ -150,7 +152,8 @@ const validDomain = (d) => /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\
 let NAIVE_ON = false;   // NAIVE=1 且端口/域名/Token 齐全（main 里判定并提示缺项）
 let NAIVE_READY = false; // 真证书就绪、入站已进配置
 
-// .so 的 SHA256 写死在这里校验下载产物：v0.1.0 Release 的 SHA256SUMS 值，六个齐全。
+// .so 的 SHA256 写死在这里校验下载产物：待 v0.2.0 Release 发出后回填其
+// SHA256SUMS 值（现为 v0.1.0 旧值占位，新产物校验会不符，回填前勿发版部署）。
 const LIB_SHA256 = {
   amd64: { sbx: '29bdf6bcf480dacc45378b18749ca5e2bb804956cffa5716683908ab2e3ac0f5', bot: 'c94d7d7191968c9b6a099d4d1653033f210df18544f4747ab0f338a8c47d0f17', komari: '3d58a57ed18714b5480a7d187b7c8474174f3ff54563908f39b80a2cc3c14d84' },
   arm64: { sbx: 'c31c3e49eb40ead2bb92d93255f3223f60a45c3b6bf549088e44ff74b2f5b3e2', bot: '0790e62e166e33bb931064dbce5ac0162d76ba632a821cd32141663690f13232', komari: '5987e9a1cf2724f57d3f27ff0dadedc21f9bded5212f6989748edf67603b5c01' },
@@ -386,8 +389,10 @@ function loadKoffi() {
   }
   return koffi;
 }
-// 绑定一个 .so 的导出；缺导出直接 fatal 并点名（多半是拿了旧版/POC .so）
-function bindLib(libPath, label, sigs) {
+// 绑定一个 .so 的导出；缺导出直接 fatal 并点名（多半是拿了旧版/POC .so）。
+// optionalSigs 缺失只警告降级（如旧版 sbx.so 没有 SingBoxStatus，
+// 看门狗跳过 core 检查），不拦启动。
+function bindLib(libPath, label, sigs, optionalSigs = {}) {
   let lib;
   try {
     lib = loadKoffi().load(libPath);
@@ -402,6 +407,14 @@ function bindLib(libPath, label, sigs) {
     } catch (e) {
       fatal(`[native] ${label} 缺少导出 ${sig}（${e.message}）。` +
         '这份 .so 不是完整版构建（POC 版就没有 Status/Generate 导出），请换完整版 .so。');
+    }
+  }
+  for (const [key, sig] of Object.entries(optionalSigs)) {
+    try {
+      out[key] = lib.func(sig);
+    } catch (e) {
+      console.error(`[!] [native] ${label} 缺少可选导出 ${sig}，相关功能降级` +
+        '（旧版 .so？看门狗将跳过该组件检查）');
     }
   }
   return out;
@@ -882,19 +895,25 @@ function pollArgoLog() {
   }, 2000);
 }
 
-/* ---------------- 看门狗：Status=2 错误退出 -> fatal 整进程 ---------------- */
+/* -------- 看门狗：三组件都查 Status，异常 -> fatal 整进程 --------
+ * core 是核心组件：停了（Status 1 或 2）节点全断，都触发退出；
+ * cloudflared/Komari 只对 2 退出，1 只警告（同原规格）。
+ * Naive 续期 Stop+Start 是同步连续调用，事件循环期间看门狗跑不了，
+ * 不会误报。旧版 sbx.so 无 SingBoxStatus 时降级跳过 core。 */
 function startWatchdog() {
   setInterval(() => {
     if (stopping) return;
     const checks = [];
+    if (native.sbx && native.sbx.SingBoxStatus)
+      checks.push(['SB', 'sing-box', () => native.sbx.SingBoxStatus()]);
     if (native.bot) checks.push(['AG', 'cloudflared', () => native.bot.CloudflaredStatus()]);
     if (native.komari) checks.push(['KO', 'Komari', () => native.komari.KomariStatus()]);
     for (const [short, label, fn] of checks) {
       let st;
       try { st = fn(); } catch (e) { fatal(`[看门狗] ${label} Status 调用出错: ${e.message}`); }
       compStatus[short] = st;
-      if (st === 2) {
-        fatal(`[看门狗] ${label} 已错误退出（Status=2），整进程退出等平台拉起` +
+      if (st === 2 || (short === 'SB' && st === 1)) {
+        fatal(`[看门狗] ${label} 已停止（Status=${st}），整进程退出等平台拉起` +
           (label === 'cloudflared' && !ARGO_FIXED ? '（临时隧道日志看 .npm/argo.log）' : ''));
       }
       if (st === 1 && !warnedCleanStop.has(short)) {
@@ -929,6 +948,10 @@ function startHttp() {
 
 /* ---------------- 安静模式状态行 ---------------- */
 function statusLine() {
+  // SB 实时查 SingBoxStatus（旧 .so 无导出时回退看门狗维护的 compStatus）
+  if (native.sbx && native.sbx.SingBoxStatus) {
+    try { compStatus.SB = native.sbx.SingBoxStatus(); } catch {}
+  }
   const parts = [`SB${compStatus.SB === 0 ? '✓' : '✗'}`];
   if (ARGO_ON) parts.push(`AG${compStatus.AG === 0 ? '✓' : '✗'}`);
   if (KOMARI_ON) parts.push(`KO${compStatus.KO === 0 ? '✓' : '✗'}`);
@@ -995,7 +1018,8 @@ async function main() {
     sbxSigs.GenerateRealityKeyPair = 'int GenerateRealityKeyPair(str)';
   }
   applyMemoryTiers(); // 必须在加载第一个 .so 前设 Go 运行时环境变量
-  native.sbx = bindLib(libPaths.sbx, 'sbx.so', sbxSigs);
+  native.sbx = bindLib(libPaths.sbx, 'sbx.so', sbxSigs,
+    { SingBoxStatus: 'int SingBoxStatus()' });
 
   loadUuid();
   if (CERT_ON) ensureCert();
