@@ -152,11 +152,10 @@ const validDomain = (d) => /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\
 let NAIVE_ON = false;   // NAIVE=1 且端口/域名/Token 齐全（main 里判定并提示缺项）
 let NAIVE_READY = false; // 真证书就绪、入站已进配置
 
-// .so 的 SHA256 写死在这里校验下载产物：待 v0.2.0 Release 发出后回填其
-// SHA256SUMS 值（现为 v0.1.0 旧值占位，新产物校验会不符，回填前勿发版部署）。
+// .so 的 SHA256 写死在这里校验下载产物：v0.2.0 Release 的 SHA256SUMS 值，六个齐全。
 const LIB_SHA256 = {
-  amd64: { sbx: '29bdf6bcf480dacc45378b18749ca5e2bb804956cffa5716683908ab2e3ac0f5', bot: 'c94d7d7191968c9b6a099d4d1653033f210df18544f4747ab0f338a8c47d0f17', komari: '3d58a57ed18714b5480a7d187b7c8474174f3ff54563908f39b80a2cc3c14d84' },
-  arm64: { sbx: 'c31c3e49eb40ead2bb92d93255f3223f60a45c3b6bf549088e44ff74b2f5b3e2', bot: '0790e62e166e33bb931064dbce5ac0162d76ba632a821cd32141663690f13232', komari: '5987e9a1cf2724f57d3f27ff0dadedc21f9bded5212f6989748edf67603b5c01' },
+  amd64: { sbx: '3bb48edcfdd23c063ad234e5299994baac26b44ae2c58f30b85e46349b4b39d2', bot: 'c94d7d7191968c9b6a099d4d1653033f210df18544f4747ab0f338a8c47d0f17', komari: '3d58a57ed18714b5480a7d187b7c8474174f3ff54563908f39b80a2cc3c14d84' },
+  arm64: { sbx: '0a415cab27030e99c8f2f25c8a7c3ae8770d37e118c4db00e50336c6c30d9457', bot: '0790e62e166e33bb931064dbce5ac0162d76ba632a821cd32141663690f13232', komari: '5987e9a1cf2724f57d3f27ff0dadedc21f9bded5212f6989748edf67603b5c01' },
 };
 
 let UUID = '';
