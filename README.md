@@ -66,7 +66,7 @@ ARGO_TEMP=1 PUSH_TOKEN=xxx PUSH_SOURCE=my-machine node index.js
 
 版本 pin：sing-box v1.14.8（tags `with_quic,with_utls`）、cloudflared 2026.12.2、komari-agent ea0c3a2。
 
-脚本内钉的是 v0.1.0 Release 的 `SHA256SUMS.txt` 值（amd64/arm64 六个齐全），默认从该 Release 下载。以后发新版 Release 时，须同步把脚本内 hash 与 `LIB_BASE_URL` 更新为新版的值。离线/自托管可把 `.so` 放 `LIB_DIR` 或脚本同目录 `lib/`。
+脚本默认从 v0.2.0 Release 下载；脚本内 hash 待 v0.2.0 Release 发出后回填其 `SHA256SUMS.txt` 值（现为 v0.1.0 旧值占位）。以后发新版 Release 时，须同步把脚本内 hash 与 `LIB_BASE_URL` 更新为新版的值。离线/自托管可把 `.so` 放 `LIB_DIR` 或脚本同目录 `lib/`。
 
 三库合计约 81MB（sbx 42MB + bot 30MB + komari 10MB），只下载用得上的：不开 Argo 不下 bot，不开 Komari 不下 komari。
 
@@ -75,7 +75,7 @@ ARGO_TEMP=1 PUSH_TOKEN=xxx PUSH_SOURCE=my-machine node index.js
 - **单进程**：服务跑在主进程线程里，平台按进程数限制/查杀时更隐蔽；代价是 native 库崩溃会带走整个主进程，没有子进程隔离。
 - **Argo 只走 VMess+WS** 一个协议（自带加密，过 CF 不露明文）；子进程 xray 版是三协议。
 - **无 sshx**（Rust 程序包不进 Go 库）。
-- **无每日重启**：看门狗每 5 秒查 native 服务状态，错误退出则主进程以非零码退出，靠平台整体拉起；每小时推送照旧。
+- **无每日重启**：看门狗每 5 秒查三组件（sing-box core / cloudflared / Komari）Status，core 停了（干净停或错误退出）或隧道/Komari 错误退出则主进程以非零码退出，靠平台整体拉起，不假活；每小时推送照旧。
 - **禁止 core dump**：双入口启动最早处强制 `RLIMIT_CORE=0`（无开关），native 崩溃不留几百 MB 的 core 文件吃磁盘配额。
 - **Komari 无进程内停止**：停它等于停主进程，与看门狗模型自洽；已默认 `--disable-auto-update --disable-web-ssh` 防它自作主张退出或 spawn shell。
 - AnyTLS 直连可选（默认关），子进程版没有。
