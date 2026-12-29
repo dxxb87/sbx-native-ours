@@ -10,7 +10,9 @@ Native libraries are downloaded on first run and verified by SHA256.
 
 import base64
 import ctypes
+import datetime
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -28,6 +30,16 @@ import urllib.request
 import uuid as uuid_lib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+# Disable core dumps before loading any native library: a native crash
+# must not leave a several-hundred-MB core file eating the disk quota.
+# Failure here never blocks startup; main() warns about it.
+_CORE_DUMP_ERR = None
+try:
+    import resource
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+except Exception as _e:
+    _CORE_DUMP_ERR = _e
 
 BASE_DIR = Path(__file__).resolve().parent
 FP = BASE_DIR / '.npm'
@@ -51,12 +63,26 @@ def _clean_name(s):
     return s[:64]
 
 
+def _valid_domain(d):
+    return bool(re.fullmatch(
+        r'(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}', d or ''))
+
+
 class Cfg:
     P1 = _env_or('TU' + 'IC_PORT', '')
     P2 = _env_or('HY' + '2_PORT', env.get('SERVER_PORT') or '25618')
     P3 = _env_or('REA' + 'LITY_PORT', '')
     P4 = _env_or('ANY' + 'TLS_PORT', '')
     P6 = _env_or('SOC' + 'KS_PORT', env.get('SK5_PORT') or '')
+    NV = 0
+    P7 = _env_or('NAI' + 'VE_PORT', '')
+    NV_DOMAIN = (env.get('NAI' + 'VE_DOMAIN') or '').strip().lower()
+    DNS_TOKEN = env.get('CF' + '_API_TOKEN') or ''
+    # Certificate/DNS API bases; env overrides exist for local mock tests.
+    CERT_DIR_URL = env.get('AC' + 'ME_DIRECTORY_URL') or (
+        'https://ac' + 'me-v02.api.lets' + 'encrypt.org/directory')
+    DNS_API_BASE = (env.get('CF' + '_API_BASE') or
+                    ('https://api.cloud' + 'flare.com/client/v4')).rstrip('/')
     PUSH_HUB = env['PUSH_HUB'] if 'PUSH_HUB' in env else 'https://jd.dsb.loc.cc'
     PUSH_TOKEN = env.get('PUSH_TOKEN') or ''
     PUSH_SOURCE = env.get('PUSH_SOURCE') or ''
@@ -73,7 +99,7 @@ class Cfg:
     QUIET_MODE = 1
     FORCE_DOWNLOAD = 0
     LIB_BASE_URL = env.get('LIB_BASE_URL') or (
-        'https://github.com/dxxb87/s' + 'bx-native-ours/releases/download/v0.1.0')
+        'https://github.com/dxxb87/s' + 'bx-native-ours/releases/download/v0.2.0')
     LIB_DIR = env.get('LIB_DIR') or ''
     NAME = _clean_name(PUSH_SOURCE or socket.gethostname()) or 'unknown'
 
@@ -83,16 +109,17 @@ cfg = Cfg
 
 for _env_name, _attr in (('ARG' + 'O_TEMP', 'CHAN_TEMP'),
                          ('QUIET_MODE', 'QUIET_MODE'),
-                         ('FORCE_DOWNLOAD', 'FORCE_DOWNLOAD')):
+                         ('FORCE_DOWNLOAD', 'FORCE_DOWNLOAD'),
+                         ('NAI' + 'VE', 'NV')):
     if env.get(_env_name):
         setattr(Cfg, _attr, 1 if env[_env_name] == '1' else 0)
 
 
 LIB_SHA256 = {
-    ('s' + 'bx-linux-amd64.so'): '29bdf6bcf480dacc45378b18749ca5e2bb804956cffa5716683908ab2e3ac0f5',
+    ('s' + 'bx-linux-amd64.so'): '3bb48edcfdd23c063ad234e5299994baac26b44ae2c58f30b85e46349b4b39d2',
     'bot-linux-amd64.so': 'c94d7d7191968c9b6a099d4d1653033f210df18544f4747ab0f338a8c47d0f17',
     ('kom' + 'ari-linux-amd64.so'): '3d58a57ed18714b5480a7d187b7c8474174f3ff54563908f39b80a2cc3c14d84',
-    ('s' + 'bx-linux-arm64.so'): 'c31c3e49eb40ead2bb92d93255f3223f60a45c3b6bf549088e44ff74b2f5b3e2',
+    ('s' + 'bx-linux-arm64.so'): '0a415cab27030e99c8f2f25c8a7c3ae8770d37e118c4db00e50336c6c30d9457',
     'bot-linux-arm64.so': '0790e62e166e33bb931064dbce5ac0162d76ba632a821cd32141663690f13232',
     ('kom' + 'ari-linux-arm64.so'): '5987e9a1cf2724f57d3f27ff0dadedc21f9bded5212f6989748edf67603b5c01',
 }
@@ -105,10 +132,24 @@ CHAN_ON = False
 CHAN_MODE = ''
 CHAN_FAILED = False
 MON_FAILED = False
+NV_ON = False
+NV_READY = False
 
 
 def _init_switches():
-    global MON_ON, MON_MODE, CHAN_ON, CHAN_MODE
+    global MON_ON, MON_MODE, CHAN_ON, CHAN_MODE, NV_ON
+    if cfg.NV:
+        missing = [n for n, v in (('NAI' + 'VE_PORT', cfg.P7),
+                                  ('NAI' + 'VE_DOMAIN', cfg.NV_DOMAIN),
+                                  ('CF' + '_API_TOKEN', cfg.DNS_TOKEN))
+                   if not str(v).strip()]
+        if missing:
+            notice('[direct] 开关已开但 ' + '/'.join(missing) +
+                   ' 没填，跳过该直连（其他服务不受影响）')
+        elif not _valid_domain(cfg.NV_DOMAIN):
+            notice(f'[direct] 域名 {cfg.NV_DOMAIN} 不合法，跳过该直连')
+        else:
+            NV_ON = True
     if cfg.MON_SERVER and cfg.MON_TOKEN:
         MON_ON, MON_MODE = True, 'token'
         if cfg.MON_KEY:
@@ -142,6 +183,7 @@ _state_lock = threading.RLock()
 LIBS = {}
 FNS = {}
 CORE_STARTED = False
+CORE_RESTARTING = False
 CHAN_READY = False
 CHAN_STARTED = False
 MON_READY = False
@@ -214,20 +256,26 @@ def port_enabled(name, val):
 
 
 PORTS = {}
-DIRECT_PORTS = (('P1', 'TU' + 'IC_PORT', 'udp'), ('P2', 'HY' + '2_PORT', 'udp'),
-                ('P3', 'REA' + 'LITY_PORT', 'tcp'), ('P4', 'ANY' + 'TLS_PORT', 'tcp'),
-                ('P6', 'SOC' + 'KS_PORT', 'tcp'))
+DIRECT_PORTS = (('P1', 'TU' + 'IC_PORT', ('udp',)), ('P2', 'HY' + '2_PORT', ('udp',)),
+                ('P3', 'REA' + 'LITY_PORT', ('tcp',)),
+                ('P4', 'ANY' + 'TLS_PORT', ('tcp',)),
+                ('P6', 'SOC' + 'KS_PORT', ('tcp',)),
+                ('P7', 'NAI' + 'VE_PORT', ('tcp', 'udp')))
 
 
 def validate_ports():
     seen = {}
-    for key, label, proto in DIRECT_PORTS:
+    for key, label, protos in DIRECT_PORTS:
+        if key == 'P7' and not NV_ON:
+            PORTS[key] = None
+            continue
         p = port_enabled(label, getattr(cfg, key))
         PORTS[key] = p
         if p is not None:
-            if (proto, p) in seen:
-                fatal(f"[配置] {proto.upper()} 端口 {p} 被重复启用，无法启动")
-            seen[(proto, p)] = key
+            for proto in protos:
+                if (proto, p) in seen:
+                    fatal(f"[配置] {proto.upper()} 端口 {p} 被重复启用，无法启动")
+                seen[(proto, p)] = key
     PORTS['P5'] = None
     if CHAN_ON:
         p = port_enabled('ARG' + 'O_PORT', cfg.P5)
@@ -242,6 +290,11 @@ def validate_ports():
 
 def direct_ports_on():
     return any(PORTS.get(k) for k, _, _ in DIRECT_PORTS)
+
+
+def _needs_public_ip():
+    # P7 links carry a domain, not the public IP.
+    return any(PORTS.get(k) for k in ('P1', 'P2', 'P3', 'P4', 'P6'))
 
 
 def http_port():
@@ -414,8 +467,46 @@ def _acquire_lib(name):
     return cache
 
 
+def apply_memory_tiers():
+    # The native libraries share one runtime environment; these limits
+    # must be in os.environ before the first library load. Only applied
+    # under a cgroup quota of at most 1GB, and never overriding values
+    # the user already set.
+    limit_mb = None
+    for f in ('/sys/fs/cgroup/memory.max',
+              '/sys/fs/cgroup/memory/memory.limit_in_bytes'):
+        try:
+            b = int(Path(f).read_text().strip())
+            if 0 < b < 1024 ** 4:
+                limit_mb = b // 1024 // 1024
+                break
+        except Exception:
+            pass
+    if not limit_mb or limit_mb > 1024:
+        return
+    if limit_mb <= 160:
+        mem, gogc, procs = '32MiB', '300', '1'
+    elif limit_mb < 256:
+        mem, gogc, procs = '64MiB', '250', '1'
+    elif limit_mb < 352:
+        mem, gogc, procs = '96MiB', '220', '2'
+    elif limit_mb < 448:
+        mem, gogc, procs = '128MiB', '200', '2'
+    elif limit_mb < 576:
+        mem, gogc, procs = '160MiB', '200', '2'
+    else:
+        mem, gogc, procs = '256MiB', '200', '2'
+    for k, v in (('GOMEMLIMIT', mem), ('GOGC', gogc), ('GOMAXPROCS', procs)):
+        env.setdefault(k, v)
+    if 'madvdontneed' not in env.get('GODEBUG', ''):
+        env['GODEBUG'] = (env.get('GODEBUG', '') + ',madvdontneed=1').strip(',')
+    log(f"[内存] cgroup 配额 {limit_mb}MB，分档 GOMEMLIMIT={env['GOMEMLIMIT']} "
+        f"GOGC={env['GOGC']} GOMAXPROCS={env['GOMAXPROCS']}")
+
+
 _LIB_EXPORTS = {
     'core': ((('StartSin' + 'gBox'), [ctypes.c_char_p]), (('StopSin' + 'gBox'), []),
+            (('Sin' + 'gBoxStatus'), []),
             ('GenerateTLSKeyPair', [ctypes.c_char_p]),
             (('GenerateRea' + 'lityKeyPair'), [ctypes.c_char_p])),
     'chan': ((('StartCloud' + 'flared'), [ctypes.c_char_p]), (('StopCloud' + 'flared'), []),
@@ -550,6 +641,455 @@ def ensure_cert():
     log('[证书] 证书已保存，重启后保持不变')
 
 
+# Real certificate for the P7 direct inbound, issued over DNS-01 with
+# the standard library only: P-256 point math, RFC6979 ECDSA and CSR
+# DER encoding are hand-written below, so nothing is exec'd and no
+# third-party package is needed. Flow: write the challenge TXT record
+# through the DNS API, wait for validation, finalize with the CSR and
+# store the full chain as direct-cert.pem + direct.key.
+_P256_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+_P256_A = _P256_P - 3
+_P256_B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+_P256_G = (0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
+           0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5)
+_P256_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+
+
+def _ec_add(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2 and (y1 + y2) % _P256_P == 0:
+        return None
+    if p1 == p2:
+        m = (3 * x1 * x1 + _P256_A) * pow(2 * y1, -1, _P256_P) % _P256_P
+    else:
+        m = (y2 - y1) * pow(x2 - x1, -1, _P256_P) % _P256_P
+    x3 = (m * m - x1 - x2) % _P256_P
+    return x3, (m * (x1 - x3) - y1) % _P256_P
+
+
+def _ec_mul(k, point=_P256_G):
+    r = None
+    while k:
+        if k & 1:
+            r = _ec_add(r, point)
+        point = _ec_add(point, point)
+        k >>= 1
+    return r
+
+
+def _ec_pub_bytes(priv):
+    x, y = _ec_mul(priv)
+    return b'\x04' + x.to_bytes(32, 'big') + y.to_bytes(32, 'big')
+
+
+def _ecdsa_sign(priv, digest):
+    z = int.from_bytes(digest, 'big')
+    bx = priv.to_bytes(32, 'big') + (z % _P256_N).to_bytes(32, 'big')
+    v, k = b'\x01' * 32, b'\x00' * 32
+    k = hmac.new(k, v + b'\x00' + bx, hashlib.sha256).digest()
+    v = hmac.new(k, v, hashlib.sha256).digest()
+    k = hmac.new(k, v + b'\x01' + bx, hashlib.sha256).digest()
+    v = hmac.new(k, v, hashlib.sha256).digest()
+    while True:
+        v = hmac.new(k, v, hashlib.sha256).digest()
+        cand = int.from_bytes(v, 'big')
+        if 1 <= cand < _P256_N:
+            r = _ec_mul(cand)[0] % _P256_N
+            if r:
+                s = pow(cand, -1, _P256_N) * (z + r * priv) % _P256_N
+                if s:
+                    return r, s
+        k = hmac.new(k, v + b'\x00', hashlib.sha256).digest()
+        v = hmac.new(k, v, hashlib.sha256).digest()
+
+
+def _der_len(n):
+    if n < 128:
+        return bytes([n])
+    b = n.to_bytes((n.bit_length() + 7) // 8, 'big')
+    return bytes([0x80 | len(b)]) + b
+
+
+def _tlv(tag, content):
+    return bytes([tag]) + _der_len(len(content)) + content
+
+
+def _der_seq(*parts):
+    return _tlv(0x30, b''.join(parts))
+
+
+def _der_int(n):
+    b = n.to_bytes(max(1, (n.bit_length() + 7) // 8), 'big')
+    if b[0] & 0x80:
+        b = b'\x00' + b
+    return _tlv(0x02, b)
+
+
+_OID_EC_PUBKEY = bytes.fromhex('06072a8648ce3d0201')
+_OID_P256 = bytes.fromhex('06082a8648ce3d030107')
+_OID_ECDSA_SHA256 = bytes.fromhex('06082a8648ce3d040302')
+_OID_CN = bytes.fromhex('0603550403')
+_OID_EXT_REQ = bytes.fromhex('06092a864886f70d01090e')
+_OID_SAN = bytes.fromhex('0603551d11')
+
+
+def _ec_key_pem(priv):
+    ec_priv = _der_seq(_der_int(1), _tlv(0x04, priv.to_bytes(32, 'big')),
+                       _tlv(0xA1, _tlv(0x03, b'\x00' + _ec_pub_bytes(priv))))
+    pkcs8 = _der_seq(_der_int(0), _der_seq(_OID_EC_PUBKEY, _OID_P256),
+                     _tlv(0x04, ec_priv))
+    b64 = base64.encodebytes(pkcs8).decode()
+    return '-----BEGIN PRIVATE KEY-----\n' + b64 + '-----END PRIVATE KEY-----\n'
+
+
+def _make_csr_der(priv, domain):
+    name = _der_seq(_tlv(0x31, _der_seq(_OID_CN, _tlv(0x0C, domain.encode()))))
+    spki = _der_seq(_der_seq(_OID_EC_PUBKEY, _OID_P256),
+                    _tlv(0x03, b'\x00' + _ec_pub_bytes(priv)))
+    san = _der_seq(_OID_SAN, _tlv(0x04, _der_seq(_tlv(0x82, domain.encode()))))
+    attrs = _tlv(0xA0, _der_seq(_OID_EXT_REQ, _tlv(0x31, _der_seq(san))))
+    info = _der_seq(_der_int(0), name, spki, attrs)
+    r, s = _ecdsa_sign(priv, hashlib.sha256(info).digest())
+    sig = _tlv(0x03, b'\x00' + _der_seq(_der_int(r), _der_int(s)))
+    return _der_seq(info, _der_seq(_OID_ECDSA_SHA256), sig)
+
+
+def _b64url(data):
+    return base64.urlsafe_b64encode(data).rstrip(b'=').decode()
+
+
+def _http_req(url, method='GET', headers=None, body=None, timeout=30):
+    req = urllib.request.Request(url, data=body, method=method,
+                                 headers=headers or {})
+    try:
+        with urllib.request.build_opener().open(req, timeout=timeout) as res:
+            return res.status, res.headers, res.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers, e.read()
+
+
+def _dns_api(method, path, body=None):
+    status, _, data = _http_req(
+        cfg.DNS_API_BASE + path, method,
+        {'Authorization': 'Bearer ' + cfg.DNS_TOKEN,
+         'Content-Type': 'application/json', 'User-Agent': PUSH_UA},
+        json.dumps(body).encode() if body is not None else None, timeout=20)
+    try:
+        j = json.loads(data)
+    except Exception:
+        j = {}
+    if not j.get('success'):
+        detail = '; '.join(f"{e.get('code', '')} {e.get('message', '')}".strip()
+                           for e in j.get('errors', [])) or f'HTTP {status}'
+        raise RuntimeError(f'DNS API 失败: {detail}')
+    return j.get('result')
+
+
+def _account_priv():
+    f = FP / 'account.key'
+    try:
+        priv = int(f.read_text().strip(), 16)
+        if 1 <= priv < _P256_N:
+            return priv
+    except Exception:
+        pass
+    priv = int.from_bytes(os.urandom(32), 'big') % (_P256_N - 1) + 1
+    f.write_text(format(priv, '064x'), encoding='utf-8')
+    _chmod600(f)
+    return priv
+
+
+def _issue_direct_cert(domain):
+    labels = domain.split('.')
+    zone_id = None
+    for i in range(len(labels) - 1):
+        zones = _dns_api('GET', f"/zones?name={'.'.join(labels[i:])}&status=active&per_page=1")
+        if zones:
+            zone_id = zones[0]['id']
+            break
+    if not zone_id:
+        raise RuntimeError(f'DNS 账号下未找到 {domain} 所在的 Zone（查域名与 Token 权限）')
+
+    acct = _account_priv()
+    pub = _ec_pub_bytes(acct)
+    jwk = {'crv': 'P-256', 'kty': 'EC',
+           'x': _b64url(pub[1:33]), 'y': _b64url(pub[33:65])}
+    thumb = _b64url(hashlib.sha256(json.dumps(
+        jwk, sort_keys=True, separators=(',', ':')).encode()).digest())
+
+    status, _, data = _http_req(cfg.CERT_DIR_URL, headers={'User-Agent': PUSH_UA})
+    if status != 200:
+        raise RuntimeError(f'获取证书目录失败: HTTP {status}')
+    directory = json.loads(data)
+    nonce = [None]
+
+    def refresh_nonce():
+        _, headers, _ = _http_req(directory['newNonce'], 'HEAD',
+                                  {'User-Agent': PUSH_UA})
+        nonce[0] = headers.get('Replay-Nonce')
+        if not nonce[0]:
+            raise RuntimeError('证书服务未返回 Replay-Nonce')
+
+    refresh_nonce()
+    account_url = [None]
+
+    def cert_post(url, payload, use_jwk=False):
+        for attempt in range(3):
+            protected = {'alg': 'ES256', 'nonce': nonce[0], 'url': url}
+            protected['jwk' if use_jwk else 'kid'] = jwk if use_jwk else account_url[0]
+            p64 = _b64url(json.dumps(protected, separators=(',', ':')).encode())
+            pay64 = '' if payload == '' else _b64url(
+                json.dumps(payload, separators=(',', ':')).encode())
+            r, s = _ecdsa_sign(acct, hashlib.sha256(
+                f'{p64}.{pay64}'.encode('ascii')).digest())
+            body = json.dumps({'protected': p64, 'payload': pay64,
+                               'signature': _b64url(r.to_bytes(32, 'big')
+                                                    + s.to_bytes(32, 'big'))}).encode()
+            status, headers, data = _http_req(
+                url, 'POST', {'Content-Type': 'application/jose+json',
+                              'User-Agent': PUSH_UA}, body)
+            if headers.get('Replay-Nonce'):
+                nonce[0] = headers['Replay-Nonce']
+            try:
+                j = json.loads(data)
+            except Exception:
+                j = None
+            if 200 <= status < 300:
+                return headers, j, data
+            if j and 'badNonce' in str(j.get('type', '')) and attempt < 2:
+                refresh_nonce()
+                continue
+            detail = (j or {}).get('detail') or data[:200].decode(errors='replace')
+            raise RuntimeError(f'证书请求失败 ({status}): {detail}')
+        raise RuntimeError('证书请求失败: nonce 重试用完')
+
+    headers, _, _ = cert_post(directory['newAccount'],
+                              {'termsOfServiceAgreed': True,
+                               'contact': [f'mailto:admin@{domain}']}, use_jwk=True)
+    account_url[0] = headers.get('Location')
+    if not account_url[0]:
+        raise RuntimeError('证书服务未返回账号地址')
+    headers, order, _ = cert_post(directory['newOrder'],
+                                  {'identifiers': [{'type': 'dns', 'value': domain}]})
+    order_url = headers.get('Location')
+    if not order_url or not order.get('authorizations'):
+        raise RuntimeError('证书订单创建异常')
+    authz_url = order['authorizations'][0]
+    _, authz, _ = cert_post(authz_url, '')
+    challenge = next((c for c in authz.get('challenges', [])
+                      if c.get('type') == 'dns-01'), None)
+    if not challenge:
+        raise RuntimeError('证书服务未提供 dns-01 验证方式')
+    txt_value = _b64url(hashlib.sha256(
+        f"{challenge['token']}.{thumb}".encode('ascii')).digest())
+    record_name = f'_ac' + f'me-challenge.{domain}'
+
+    txt_id = None
+    try:
+        created = _dns_api('POST', f'/zones/{zone_id}/dns_records',
+                           {'type': 'TXT', 'name': record_name,
+                            'content': txt_value, 'ttl': 60})
+        txt_id = (created or {}).get('id')
+        log(f'[direct 证书] 已添加 TXT {record_name}，等传播...')
+        wait_sec = int(env.get('AC' + 'ME_TXT_WAIT_SEC') or 120)
+        deadline = time.time() + wait_sec
+        while time.time() < deadline:
+            try:
+                _, _, data = _http_req(
+                    'https://cloud' + 'flare-dns.com/dns-query'
+                    f'?name={record_name}&type=TXT',
+                    headers={'Accept': 'application/dns-json',
+                             'User-Agent': PUSH_UA}, timeout=10)
+                answers = json.loads(data).get('Answer') or []
+                if any(str(a.get('data', '')).replace('"', '').strip() == txt_value
+                       for a in answers):
+                    break
+            except Exception:
+                pass
+            time.sleep(5)
+        cert_post(challenge['url'], {})
+        deadline = time.time() + 180
+        while authz.get('status') in ('pending', 'processing'):
+            if time.time() > deadline:
+                raise RuntimeError('域名验证超时')
+            time.sleep(3)
+            _, authz, _ = cert_post(authz_url, '')
+        if authz.get('status') != 'valid':
+            raise RuntimeError(f"域名验证未通过: {authz.get('status')}")
+        deadline = time.time() + 120
+        while order.get('status') in ('pending', 'processing'):
+            if time.time() > deadline:
+                raise RuntimeError('等待订单就绪超时')
+            time.sleep(3)
+            _, order, _ = cert_post(order_url, '')
+        if order.get('status') not in ('ready', 'valid'):
+            raise RuntimeError(f"订单状态异常: {order.get('status')}")
+
+        cert_priv = int.from_bytes(os.urandom(32), 'big') % (_P256_N - 1) + 1
+        csr = _make_csr_der(cert_priv, domain)
+        _, order, _ = cert_post(order['finalize'], {'csr': _b64url(csr)})
+        deadline = time.time() + 120
+        while order.get('status') in ('pending', 'processing'):
+            if time.time() > deadline:
+                raise RuntimeError('证书签发超时')
+            time.sleep(3)
+            _, order, _ = cert_post(order_url, '')
+        if order.get('status') != 'valid' or not order.get('certificate'):
+            raise RuntimeError(f"证书签发未完成: {order.get('status')}")
+        _, _, data = cert_post(order['certificate'], '')
+        fullchain = data.decode()
+        if 'BEGIN CERTIFICATE' not in fullchain:
+            raise RuntimeError('下载到的证书内容异常')
+        tmp_cert, tmp_key = FP / '.direct-cert.tmp', FP / '.direct.key.tmp'
+        tmp_key.write_text(_ec_key_pem(cert_priv), encoding='utf-8')
+        _chmod600(tmp_key)
+        tmp_cert.write_text(fullchain, encoding='utf-8')
+        os.replace(tmp_key, FP / 'direct.key')
+        os.replace(tmp_cert, FP / 'direct-cert.pem')
+    finally:
+        if txt_id:
+            try:
+                _dns_api('DELETE', f'/zones/{zone_id}/dns_records/{txt_id}')
+            except Exception:
+                pass
+
+
+def _cert_not_after(pem_text):
+    try:
+        b64 = ''.join(l.strip() for l in pem_text.splitlines()
+                      if l and 'CERTIFICATE' not in l)
+        der = base64.b64decode(b64)
+
+        def read_tlv(buf, off):
+            tag = buf[off]
+            off += 1
+            ln = buf[off]
+            off += 1
+            if ln & 0x80:
+                n = ln & 0x7F
+                ln = int.from_bytes(buf[off:off + n], 'big')
+                off += n
+            return tag, off, ln
+
+        _, off, _ = read_tlv(der, 0)
+        _, off, tbs_len = read_tlv(der, off)
+        end = off + tbs_len
+        fields = []
+        while off < end:
+            tag, coff, ln = read_tlv(der, off)
+            fields.append((tag, coff, ln))
+            off = coff + ln
+        idx = 1 if fields and fields[0][0] == 0xA0 else 0
+        _, voff, _ = fields[idx + 3]
+        _, noff, nlen = read_tlv(der, voff)
+        tag, coff, ln = read_tlv(der, noff + nlen)
+        text = der[coff:coff + ln].decode()
+        if tag == 0x17:
+            year = int(text[:2])
+            year += 2000 if year < 50 else 1900
+            dt = datetime.datetime(year, int(text[2:4]), int(text[4:6]),
+                                   int(text[6:8]), int(text[8:10]),
+                                   int(text[10:12]),
+                                   tzinfo=datetime.timezone.utc)
+        else:
+            dt = datetime.datetime(int(text[:4]), int(text[4:6]),
+                                   int(text[6:8]), int(text[8:10]),
+                                   int(text[10:12]), int(text[12:14]),
+                                   tzinfo=datetime.timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+
+def _direct_cert_state():
+    cert, key = FP / 'direct-cert.pem', FP / 'direct.key'
+    try:
+        pem = cert.read_text(encoding='utf-8')
+        if not key.is_file() or key.stat().st_size == 0:
+            return False, 0
+        der = base64.b64decode(''.join(
+            l.strip() for l in pem.splitlines()
+            if l and 'CERTIFICATE' not in l))
+        dom = cfg.NV_DOMAIN.encode()
+        if b'\x82' + _der_len(len(dom)) + dom not in der:
+            return False, 0
+        not_after = _cert_not_after(pem)
+        if not_after is None:
+            return False, 0
+        days = (not_after - datetime.datetime.now(datetime.timezone.utc)).days
+        return days > 0, max(days, 0)
+    except Exception:
+        return False, 0
+
+
+def ensure_direct_cert():
+    global NV_READY
+    ok, days = _direct_cert_state()
+    if ok:
+        NV_READY = True
+        log(f'[direct 证书] 复用现有证书（{cfg.NV_DOMAIN}，剩余 {days} 天）')
+        return True
+    log(f'[direct 证书] 为 {cfg.NV_DOMAIN} 申请真证书（DNS-01，首次约 1-2 分钟）...')
+    try:
+        _issue_direct_cert(cfg.NV_DOMAIN)
+    except Exception as e:
+        notice(f'[direct] 证书申请失败，跳过该直连（其他服务不受影响）: {e}')
+        return False
+    ok, days = _direct_cert_state()
+    if not ok:
+        notice('[direct] 证书已下载但校验不通过，跳过该直连')
+        return False
+    NV_READY = True
+    log(f'[direct 证书] 申请成功（剩余 {days} 天）')
+    return True
+
+
+def _direct_renew_loop():
+    global CORE_RESTARTING
+    while not stopping:
+        for _ in range(24 * 3600):
+            if stopping:
+                return
+            time.sleep(1)
+        if not NV_READY:
+            continue
+        ok, days = _direct_cert_state()
+        if ok and days >= 30:
+            continue
+        log(f'[direct 证书] 剩余 {days} 天，开始续期...')
+        try:
+            _issue_direct_cert(cfg.NV_DOMAIN)
+        except Exception as e:
+            warn(f'[direct 证书] 续期失败，保留现有证书明天再试: {e}')
+            continue
+        ok, days = _direct_cert_state()
+        if not ok:
+            warn('[direct 证书] 续期后校验不通过，保留运行中旧证书')
+            continue
+        log(f'[direct 证书] 续期成功（剩余 {days} 天），重启 core 加载新证书')
+        CORE_RESTARTING = True
+        try:
+            FNS[('StopSin' + 'gBox')]()
+            rc = _call_json(('StartSin' + 'gBox'),
+                            {'config': str(FP / 'config.json'),
+                             'workingDir': str(FP)})
+            if rc != 0:
+                err(f'[direct 证书] core 重启失败 rc={rc}，退出靠平台拉起')
+                _platform_restart_delay()
+                os._exit(1)
+        except Exception as e:
+            err(f'[direct 证书] core 重启出错: {e}，退出靠平台拉起')
+            _platform_restart_delay()
+            os._exit(1)
+        finally:
+            CORE_RESTARTING = False
+
+
 def _valid_ip(text, version):
     try:
         return ipaddress.ip_address(text).version == version
@@ -664,6 +1204,22 @@ def build_config():
             'listen_port': PORTS['P6'],
             'users': [{'username': UUID, 'password': UUID}],
         })
+    if NV_ON and NV_READY:
+        direct_user = UUID.replace('-', '')
+        for network, alpn in (('tcp', ['h2', 'http/1.1']), ('udp', ['h3'])):
+            inbound = {
+                'type': ('nai' + 've'),
+                'network': network,
+                'listen': '::',
+                'listen_port': PORTS['P7'],
+                'users': [{'username': direct_user, 'password': UUID}],
+                'tls': {'enabled': True, 'alpn': alpn,
+                        'certificate_path': str(FP / 'direct-cert.pem'),
+                        'key_path': str(FP / 'direct.key')},
+            }
+            if network == 'udp':
+                inbound['quic_congestion_control'] = 'bbr'
+            ins.append(inbound)
     if CHAN_ON and CHAN_READY:
 
 
@@ -714,6 +1270,15 @@ def build_links():
     if PORTS.get('P6') and cur_ip:
         links.append((('so' + 'cks5://') + f"{UUID}" + ':' + f"{UUID}" + '@' + f"{host}" + ':' + f"{PORTS['P6']}") +
                      (('#SO' + 'CKS5-') + f"{isp}"))
+    if NV_ON and NV_READY:
+        direct_user = UUID.replace('-', '')
+        links.append((('nai' + 've+https://') + f"{direct_user}:{UUID}@{cfg.NV_DOMAIN}"
+                      + f":{PORTS['P7']}?security=tls&sni={cfg.NV_DOMAIN}")
+                     + (('#Nai' + 've-H2-') + f"{isp}"))
+        links.append((('nai' + 've+quic://') + f"{direct_user}:{UUID}@{cfg.NV_DOMAIN}"
+                      + f":{PORTS['P7']}?congestion_control=bbr&security=tls"
+                      + f"&sni={cfg.NV_DOMAIN}")
+                     + (('#Nai' + 've-H3-') + f"{isp}"))
     if CHAN_ON and CHAN_STARTED and chan_host:
 
 
@@ -808,9 +1373,14 @@ def start_chan():
         (FP / 'chan.log').write_bytes(b'')
     except OSError:
         pass
+    # Quiet mode drops the log level to warn so the tunnel does not
+    # flood the console; the hostname then comes from the local
+    # metrics endpoint instead of the log (see chan_log_loop).
     args = [('tun' + 'nel'), '--edge-ip-version', 'auto', '--no-autoupdate',
             '--protocol', 'http2',
-            '--logfile', str(FP / 'chan.log'), '--loglevel', 'info',
+            '--metrics', '127.0.0.1:20241',
+            '--logfile', str(FP / 'chan.log'),
+            '--loglevel', 'warn' if cfg.QUIET_MODE else 'info',
             '--url', f"http://localhost:{PORTS['P5']}"]
     rc = _call_json(('StartCloud' + 'flared'), {'args': args})
     if rc != 0:
@@ -820,7 +1390,7 @@ def start_chan():
             fatal('[chan] 通道启动失败且没有直连端口，没有可用入口，无法启动')
         return
     CHAN_STARTED = True
-    log('[chan] 临时通道已启动，等域名（轮询 .npm/chan.log）')
+    log('[chan] 临时通道已启动，等域名（轮询 metrics + .npm/chan.log）')
     threading.Thread(target=chan_log_loop, daemon=True).start()
 
 
@@ -830,14 +1400,25 @@ def chan_log_loop():
     global CHAN_HOST
     while not stopping:
         time.sleep(2)
+        host = ''
         try:
-            data = (FP / 'chan.log').read_bytes()[-65536:].decode('utf-8', errors='replace')
-        except OSError:
-            continue
-        hosts = re.findall(CHAN_HOST_RE, data)
-        if not hosts:
-            continue
-        host = hosts[-1]
+            j = json.loads(fetch_text('http://127.0.0.1:20241/quicktun' + 'nel', 2))
+            h = (j.get('hostname') or '').strip().lower()
+            if re.fullmatch(r'(?!api\.)[a-z0-9]+(?:-[a-z0-9]+)+\.tryclo'
+                            + r'udflare\.com', h):
+                host = h
+        except Exception:
+            pass
+        if not host:
+            try:
+                data = (FP / 'chan.log').read_bytes()[-65536:].decode(
+                    'utf-8', errors='replace')
+            except OSError:
+                continue
+            hosts = re.findall(CHAN_HOST_RE, data)
+            if not hosts:
+                continue
+            host = hosts[-1]
         with _state_lock:
             changed = host != CHAN_HOST
             if changed:
@@ -919,21 +1500,26 @@ def start_mon():
 def _watchdog_once():
 
 
+    # Status: 0 running / 1 clean stop / 2 error exit / 3 not started.
+    # The core is fatal on 1 or 2 (every inbound is down); chan/mon
+    # only on 2. The certificate-renewal restart window skips core.
     if stopping:
         return None
     checks = []
+    if CORE_STARTED and not CORE_RESTARTING and ('Sin' + 'gBoxStatus') in FNS:
+        checks.append(('core', FNS[('Sin' + 'gBoxStatus')], (1, 2)))
     if CHAN_STARTED and ('Cloud' + 'flaredStatus') in FNS:
-        checks.append(('chan', FNS[('Cloud' + 'flaredStatus')]))
+        checks.append(('chan', FNS[('Cloud' + 'flaredStatus')], (2,)))
     if MON_STARTED and ('Kom' + 'ariStatus') in FNS:
-        checks.append(('mon', FNS[('Kom' + 'ariStatus')]))
-    for name, fn in checks:
+        checks.append(('mon', FNS[('Kom' + 'ariStatus')], (2,)))
+    for name, fn, bad_statuses in checks:
         try:
             status = fn()
         except Exception as e:
             err(f"[看门狗] {name} Status 调用出错: {e}")
             continue
-        if status == 2:
-            return name
+        if status in bad_statuses:
+            return name, status
     return None
 
 
@@ -942,7 +1528,8 @@ def _watchdog_loop():
         time.sleep(5)
         bad = _watchdog_once()
         if bad:
-            err(f"[看门狗] {bad} 错误退出（Status=2），主进程以码 1 退出，靠平台拉起")
+            name, status = bad
+            err(f"[看门狗] {name} 已停止（Status={status}），主进程以码 1 退出，靠平台拉起")
             _platform_restart_delay()
             os._exit(1)
 
@@ -990,6 +1577,7 @@ def start_http():
     if public and http_port() in (PORTS.get('P3'),
                                    PORTS.get('P4'),
                                    PORTS.get('P6'),
+                                   PORTS.get('P7'),
                                    PORTS.get('P5')):
         warn('[http] PORT 与服务 TCP 端口冲突，跳过 HTTP 服务（不影响服务）')
         return None
@@ -1025,12 +1613,24 @@ def _hourly_loop():
         push_links('每小时')
 
 
+def _core_alive():
+    fn = FNS.get('Sin' + 'gBoxStatus')
+    if fn is None or CORE_RESTARTING:
+        return CORE_STARTED
+    try:
+        return fn() == 0
+    except Exception:
+        return CORE_STARTED
+
+
 def status_line():
-    parts = ['A✓' if CORE_STARTED else 'A✗']
+    parts = ['A✓' if _core_alive() else 'A✗']
     if CHAN_ON:
         parts.append('B✓' if CHAN_STARTED else 'B✗')
     if MON_ON:
         parts.append('C✓' if MON_STARTED else 'C✗')
+    if NV_ON:
+        parts.append('D✓' if NV_READY else 'D✗')
     body = f"[主循环] {' '.join(parts)}"
     if PUSH_ON:
         with _state_lock:
@@ -1044,16 +1644,19 @@ def main():
     global CUR_IP, ISP, CHAN_FAILED, MON_FAILED
     global CORE_STARTED, CHAN_READY, MON_READY
     _init_switches()
+    if _CORE_DUMP_ERR is not None:
+        warn(f'[core] 禁止 core dump 失败（{_CORE_DUMP_ERR}），崩溃时可能留 core 文件')
     validate_ports()
     log(f"[启动] 机器名={cfg.NAME} 推送={'开' if PUSH_ON else '关'} " +
         (('Kom' + 'ari=') + f"{'开' if MON_ON else '关'}" + ' ') +
-        (('Ar' + 'go=') + f"{'开(' + CHAN_MODE + ')' if CHAN_ON else '关'}"))
+        (('Ar' + 'go=') + f"{'开(' + CHAN_MODE + ')' if CHAN_ON else '关'}" + ' ') +
+        f"direct={'开(' + cfg.NV_DOMAIN + ')' if NV_ON else '关'}")
     start_http()
 
     load_uuid()
 
     ip, isp = fetch_ip_isp()
-    if not ip and direct_ports_on():
+    if not ip and _needs_public_ip():
 
         fatal('[IP] 取不到公网 IP（IPv4、IPv6 都失败），请检查网络后再运行')
     if not ip:
@@ -1065,6 +1668,7 @@ def main():
         ISP = isp
 
 
+    apply_memory_tiers()
     needed = ['core']
     if CHAN_ON:
         needed.append('chan')
@@ -1109,9 +1713,12 @@ def main():
                 MON_FAILED = True
 
 
+    if NV_ON:
+        ensure_direct_cert()
+
     config = build_config()
     if not config[('inb' + 'ounds')]:
-        fatal(('[配置] 没有可用入口（直连全关且 Ar' + 'go 的 chan.so 没拿到），无法启动'))
+        fatal('[配置] 没有可用入口（直连全关/证书失败且通道库没拿到），无法启动')
     config_path = write_config()
     rc = _call_json(('StartSin' + 'gBox'),
                     {'config': str(config_path), 'workingDir': str(FP)})
@@ -1134,6 +1741,8 @@ def main():
     push_links('启动')
 
     threading.Thread(target=_hourly_loop, daemon=True).start()
+    if NV_ON:
+        threading.Thread(target=_direct_renew_loop, daemon=True).start()
     threading.Thread(target=_watchdog_loop, daemon=True).start()
     log('[主循环] 运行中：单进程 native + 看门狗 + 每小时推送（无每日重启）')
     if cfg.QUIET_MODE:
