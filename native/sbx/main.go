@@ -6,6 +6,8 @@
 //
 //	StartSingBox(payloadJSON) int   non-blocking, 0 = started
 //	StopSingBox() int               0 = stopped
+//	SingBoxStatus() int             0 running / 1 clean stop /
+//	                                2 error exit / 3 never started
 //	GenerateTLSKeyPair(payloadJSON) int
 //	GenerateRealityKeyPair(payloadJSON) int
 //
@@ -82,6 +84,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	box "github.com/sagernet/sing-box"
@@ -101,7 +104,18 @@ var (
 	mu       sync.Mutex
 	instance *box.Box
 	cancel   context.CancelFunc
+	// status mirrors the bot/komari Status encoding:
+	// 0 running / 1 clean stop / 2 error exit / 3 never started.
+	// Atomic so the watchdog can poll without contending with Start/Stop.
+	status atomic.Int32
 )
+
+func init() { status.Store(3) }
+
+//export SingBoxStatus
+func SingBoxStatus() C.int {
+	return C.int(status.Load())
+}
 
 func logf(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "[sbx] "+format+"\n", args...)
@@ -117,20 +131,24 @@ func StartSingBox(cPayload *C.char) C.int {
 	}
 	if cPayload == nil {
 		logf("nil payload")
+		status.Store(2)
 		return 2
 	}
 	var p startPayload
 	if err := json.Unmarshal([]byte(C.GoString(cPayload)), &p); err != nil {
 		logf("bad payload: %v", err)
+		status.Store(2)
 		return 2
 	}
 	if p.WorkingDir != "" {
 		if err := os.MkdirAll(p.WorkingDir, 0o755); err != nil {
 			logf("workingDir create: %v", err)
+			status.Store(2)
 			return 7
 		}
 		if err := os.Chdir(p.WorkingDir); err != nil {
 			logf("workingDir chdir: %v", err)
+			status.Store(2)
 			return 7
 		}
 	}
@@ -142,6 +160,7 @@ func StartSingBox(cPayload *C.char) C.int {
 		content, err = os.ReadFile(p.Config)
 		if err != nil {
 			logf("read config: %v", err)
+			status.Store(2)
 			return 3
 		}
 	}
@@ -149,6 +168,7 @@ func StartSingBox(cPayload *C.char) C.int {
 	var options option.Options
 	if err := options.UnmarshalJSONContext(globalCtx, content); err != nil {
 		logf("parse config: %v", err)
+		status.Store(2)
 		return 4
 	}
 	ctx, cancelFn := context.WithCancel(service.ExtendContext(globalCtx))
@@ -156,16 +176,19 @@ func StartSingBox(cPayload *C.char) C.int {
 	if err != nil {
 		cancelFn()
 		logf("create: %v", err)
+		status.Store(2)
 		return 5
 	}
 	if err := inst.Start(); err != nil {
 		inst.Close()
 		cancelFn()
 		logf("start: %v", err)
+		status.Store(2)
 		return 6
 	}
 	instance = inst
 	cancel = cancelFn
+	status.Store(0)
 	return 0
 }
 
@@ -184,8 +207,10 @@ func StopSingBox() C.int {
 	}
 	if err != nil {
 		logf("close: %v", err)
+		status.Store(2)
 		return 2
 	}
+	status.Store(1)
 	return 0
 }
 
