@@ -32,8 +32,8 @@ sbx-native-ours / python/app.py — 单进程 native 版节点脚本（Python �
   没有构建，直接报错）。获取顺序：LIB_DIR 里有就用本地的，其次脚本
   同目录 lib/，再其次数据目录 native/ 缓存，都没有才从 LIB_BASE_URL 下载。
   LIB_BASE_URL 默认指向本仓库 v0.2.0 Release，可用环境变量覆盖。
-  SHA256 写死在下面 LIB_SHA256 里（待 v0.2.0 Release 发出后回填
-  其 SHA256SUMS 值，现为 v0.1.0 旧值占位）；本地文件、缓存、
+  SHA256 写死在下面 LIB_SHA256 里（v0.2.0 Release 的
+  SHA256SUMS 值，六个齐全）；本地文件、缓存、
   新下载都校验，不符的下载直接丢弃、缓存不符自动重下。
   FORCE_DOWNLOAD=1 只忽略数据目录 native/ 缓存强制重下，不影响 LIB_DIR /
   lib/ 的本地文件（本地优先是排障/离线部署的口子）。
@@ -194,13 +194,12 @@ for _k in ("ARGO_TEMP", "QUIET_MODE", "FORCE_DOWNLOAD", "NAIVE"):
     if env.get(_k):
         setattr(Cfg, _k, 1 if env[_k] == "1" else 0)
 
-# .so 的 SHA256 钉校验：待 v0.2.0 Release 发出后回填其 SHA256SUMS 值
-# （现为 v0.1.0 旧值占位，新 Release 产物校验会不符，回填前勿发版部署）
+# .so 的 SHA256 钉校验：v0.2.0 Release 的 SHA256SUMS 值，六个齐全
 LIB_SHA256 = {
-    "sbx-linux-amd64.so": "29bdf6bcf480dacc45378b18749ca5e2bb804956cffa5716683908ab2e3ac0f5",
+    "sbx-linux-amd64.so": "3bb48edcfdd23c063ad234e5299994baac26b44ae2c58f30b85e46349b4b39d2",
     "bot-linux-amd64.so": "c94d7d7191968c9b6a099d4d1653033f210df18544f4747ab0f338a8c47d0f17",
     "komari-linux-amd64.so": "3d58a57ed18714b5480a7d187b7c8474174f3ff54563908f39b80a2cc3c14d84",
-    "sbx-linux-arm64.so": "c31c3e49eb40ead2bb92d93255f3223f60a45c3b6bf549088e44ff74b2f5b3e2",
+    "sbx-linux-arm64.so": "0a415cab27030e99c8f2f25c8a7c3ae8770d37e118c4db00e50336c6c30d9457",
     "bot-linux-arm64.so": "0790e62e166e33bb931064dbce5ac0162d76ba632a821cd32141663690f13232",
     "komari-linux-arm64.so": "5987e9a1cf2724f57d3f27ff0dadedc21f9bded5212f6989748edf67603b5c01",
 }
